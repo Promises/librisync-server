@@ -175,12 +175,12 @@ pub async fn add_book(app: &AppState, account: &str, provider: &str, id: &str, t
     .unwrap();
 }
 
-/// The LibriVox book in rust-core's fixture (id 12492, three sections), plus two made
-/// up from it: 817 (reachable by its page URL and archive.org item) and 999 (no
-/// sections yet).
+/// The LibriVox book in the fixture copied from rust-core's `test_fixtures/` (id 12492,
+/// three sections), plus two made up from it: 817 (reachable by its page URL and
+/// archive.org item) and 999 (no sections yet).
 pub fn librivox_fixture_books() -> Vec<LibrivoxBook> {
     let real = rust_core::providers::librivox::parse_books(include_str!(
-        "../../native/rust-core/test_fixtures/librivox_book_12492.json"
+        "../tests/fixtures/librivox_book_12492.json"
     ))
     .expect("fixture")
     .remove(0);

@@ -13,7 +13,9 @@ path = "src/main.rs"
 [dependencies]
 # SVG QR code of a pairing link (GET /devices/pairing/qr). Pure Rust, SVG renderer only.
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
-rust-core = { path = "../native/rust-core" }
+# The shared LibriSync core, pinned to a commit of the app repository. See README
+# "Updating the core" before bumping it.
+rust-core = { git = "https://github.com/Promises/LibriSync", rev = "b26c6f02fc599f707b04ee12063a0f3b52879a55" }
 
 # Must match rust-core's majors: two libsqlite3-sys versions won't link, and
 # `pipeline::run` takes rust-core's `reqwest::Client`.

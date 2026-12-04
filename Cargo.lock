@@ -2028,6 +2028,7 @@ dependencies = [
 [[package]]
 name = "rust-core"
 version = "0.0.1"
+source = "git+https://github.com/Promises/LibriSync?rev=b26c6f02fc599f707b04ee12063a0f3b52879a55#b26c6f02fc599f707b04ee12063a0f3b52879a55"
 dependencies = [
  "aes",
  "anyhow",
