@@ -5,8 +5,6 @@ and the image is published as `ghcr.io/promises/librisync-server:X.Y.Z`.
 
 ## v0.2.0
 
-Unreleased.
-
 - **Tailscale support.** Run the official `tailscale/tailscale` container next to LibriSync
   (see `docker-compose.tailscale.yml` and README "Away from home with Tailscale") and phones
   pair over the server's private `https://<name>.<tailnet>.ts.net` address, reachable from
