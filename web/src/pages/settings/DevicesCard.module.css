@@ -54,6 +54,14 @@
   font-size: var(--text-sm);
 }
 
+.tailscale {
+  padding: var(--space-2) var(--space-3);
+  border-left: 3px solid var(--color-info);
+  border-radius: var(--radius-sm);
+  background: var(--color-info-bg);
+  font-size: var(--text-sm);
+}
+
 .manual {
   display: flex;
   flex-direction: column;

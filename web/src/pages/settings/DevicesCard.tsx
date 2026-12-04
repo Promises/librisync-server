@@ -4,7 +4,7 @@ import QRCode from 'qrcode';
 import { RefreshCw, Smartphone, Unplug } from 'lucide-react';
 import { devicesApi } from '../../api/endpoints';
 import { keys, useDevices } from '../../api/queries';
-import type { DeviceView, PairingCode } from '../../api/types';
+import type { DeviceView, PairingCode, PairingUrlSource } from '../../api/types';
 import { BASE } from '../../base';
 import { Badge } from '../../components/Badge';
 import { Button } from '../../components/Button';
@@ -40,8 +40,11 @@ export function isPrivateHost(hostname: string): boolean {
   return host === '::1' || /^f[cd][0-9a-f]{2}:/.test(host) || /^fe[89ab][0-9a-f]:/.test(host);
 }
 
-/** Problems with the address a phone will be given, for the pairing panel. */
-export function pairingUrlWarnings(serverUrl: string, browserUrl: string): string[] {
+/**
+ * Problems with the address a phone will be given, for the pairing panel. A Tailscale
+ * address is expected to differ from the browser's, so that isn't flagged for one.
+ */
+export function pairingUrlWarnings(serverUrl: string, browserUrl: string, source: PairingUrlSource | null = null): string[] {
   const warnings: string[] = [];
   let url: URL | null = null;
   try {
@@ -54,11 +57,20 @@ export function pairingUrlWarnings(serverUrl: string, browserUrl: string): strin
       "This is a plain http:// address on the internet, so the phone's access token would travel unencrypted. Put the server behind HTTPS and set that address as the External URL under Settings → General.",
     );
   }
-  if (serverUrl.replace(/\/+$/, '') !== browserUrl.replace(/\/+$/, '')) {
+  if (source !== 'tailscale' && serverUrl.replace(/\/+$/, '') !== browserUrl.replace(/\/+$/, '')) {
     warnings.push(`This is not the address this browser is using (${browserUrl}). Make sure the phone can reach it.`);
   }
   return warnings;
 }
+
+const SOURCE_TEXT: Record<PairingUrlSource | 'browser', string> = {
+  environment: 'Set by LIBRISYNC_APPLICATION_URL; the QR code carries this address.',
+  tailscale:
+    "This server's Tailscale address, found automatically; the QR code carries it. LIBRISYNC_APPLICATION_URL, if set, takes its place.",
+  setting: 'The External URL from Settings → General; the QR code carries this address.',
+  browser:
+    "This browser's address; the QR code carries it. If phones reach the server at another address, set the External URL under Settings → General, or set up Tailscale.",
+};
 
 /** "ABCD-EFGH": easier to read out; the server ignores the dash. */
 function displayCode(code: string): string {
@@ -94,7 +106,8 @@ function PairingPanel({
   const now = useNow();
   const browserUrl = `${window.location.origin}${BASE}`;
   const serverUrl = pairing.url ?? browserUrl;
-  const warnings = pairingUrlWarnings(serverUrl, browserUrl);
+  const warnings = pairingUrlWarnings(serverUrl, browserUrl, pairing.urlSource);
+  const overTailscale = pairing.urlSource === 'tailscale';
   const link = pairingLink(serverUrl, pairing.code);
   const svg = useQrSvg(link);
   const left = Math.max(0, (new Date(pairing.expiresAt).getTime() - now) / 1000);
@@ -114,6 +127,12 @@ function PairingPanel({
           In the LibriSync app, open <strong>Settings → Connect to LibriSync Server</strong> and scan this code, or enter
           the address and code by hand.
         </p>
+        {overTailscale && (
+          <p className={styles.tailscale}>
+            Phones pair over Tailscale: <code className={styles.url}>{serverUrl}</code>. The phone needs the Tailscale app,
+            signed in to the same tailnet, whenever it talks to this server.
+          </p>
+        )}
         <dl className={styles.manual}>
           <div>
             <dt>Server address</dt>
@@ -121,11 +140,7 @@ function PairingPanel({
               <code className={styles.url}>{serverUrl}</code>
               <CopyButton text={serverUrl} iconOnly label="Copy server address" />
             </dd>
-            <dd className={styles.source}>
-              {pairing.url
-                ? 'The External URL from Settings → General; the QR code carries this address.'
-                : "This browser's address; the QR code carries it. If phones reach the server at another address, set the External URL under Settings → General."}
-            </dd>
+            <dd className={styles.source}>{SOURCE_TEXT[pairing.urlSource ?? 'browser']}</dd>
           </div>
           <div>
             <dt>Pairing code</dt>

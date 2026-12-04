@@ -89,6 +89,19 @@
   overflow-wrap: anywhere;
 }
 
+.tailscale {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.hint {
+  font-size: var(--text-xs);
+  color: var(--color-text-subtle);
+}
+
 .missing {
   color: var(--color-danger-fg);
   font-weight: var(--weight-semibold);

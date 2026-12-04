@@ -383,7 +383,7 @@ export function GeneralSection({ draft, set, errors }: SectionProps) {
           hint={
             g.externalUrlFromEnv
               ? 'Set by the LIBRISYNC_APPLICATION_URL environment variable.'
-              : 'The address phones and links use to reach this server, e.g. https://example.com/librisync. Leave it empty to use the address in your browser.'
+              : 'The address phones and links use to reach this server, e.g. https://example.com/librisync. Leave it empty to use the address in your browser. When Tailscale is set up, phones pair over Tailscale instead; links in notifications still use this.'
           }
         >
           {(p) => (
