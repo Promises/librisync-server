@@ -6,29 +6,34 @@ downloads new purchases promptly, back-fills the existing library slowly enough 
 trip Audible's licence throttle, and hands finished books to Audiobookshelf. It also keeps
 a shelf of public-domain LibriVox books the user picks (see "LibriVox").
 
-It is a **separate product built on the same Rust core** as the LibriSync app, not a fork:
-`server/` is its own crate that depends on `native/rust-core` by path, so every Audible
-profile fix, throttle fix or client-profile change lands in both at once.
+It is a **separate product built on the same Rust core** as the
+[LibriSync app](https://github.com/Promises/LibriSync), not a fork: this repository is its
+own crate that depends on the app repository's
+[`native/rust-core`](https://github.com/Promises/LibriSync/tree/main/native/rust-core) as a
+git dependency pinned to a commit (`Cargo.toml`), so every Audible profile fix, throttle
+fix or client-profile change reaches the server by bumping the pin (README "Updating the
+core").
 
 ## Shape
 
 ```
-server/
-  Cargo.toml            bin `librisync-server`, depends on ../native/rust-core
+(repository root)
+  Cargo.toml            bin `librisync-server`, depends on rust-core (git, pinned rev)
   src/                  axum HTTP API, scheduler, download queue, notifications
   web/                  React + Vite SPA (plain CSS, Nord palette), built into web/dist
                         and embedded in the binary with rust-embed
   Dockerfile            multi-stage: node (web) → rust (binary) → debian:trixie-slim + ffmpeg
   docker/entrypoint.sh  PUID/PGID/UMASK handling, then exec the binary under tini
+  .github/workflows/    CI (tests, clippy, web lint) and the multi-arch image + release
 ```
 
-Native core additions used by the server (both are plain Rust, no JNI, usable later by the
-app and the iOS port):
+Core additions used by the server (in the app repository; plain Rust, no JNI, usable later
+by the app and the iOS port):
 
-- `rust_core::pipeline` — executes a `DownloadPlan` end to end with the system `ffmpeg`:
+- [`rust_core::pipeline`](https://github.com/Promises/LibriSync/tree/main/native/rust-core/src/pipeline) — executes a `DownloadPlan` end to end with the system `ffmpeg`:
   resumable download, AAXC/AAX decrypt, ZIP extract, track join, validation, M4B or
   MP3-per-chapter output, tags, cover, Audiobookshelf sidecars. Stateless: no DB.
-- `rust_core::api::device_code` — Amazon device-code ("code pair") Audible sign-in, plus
+- [`rust_core::api::device_code`](https://github.com/Promises/LibriSync/tree/main/native/rust-core/src/api/device_code.rs) — Amazon device-code ("code pair") Audible sign-in, plus
   `account_from_registration`, which builds the stored `Account` from a registration.
 - `LibationError::error_code()` — stable machine codes (`license_throttled`, …).
 
@@ -177,7 +182,7 @@ normal title backoff applies.
 ## LibriVox
 
 LibriVox books are public domain and free: no sign-in, no purchase library. rust-core's
-`providers::librivox` holds the catalogue client (LibriVox's JSON feed API; links resolved
+[`providers::librivox`](https://github.com/Promises/LibriSync/tree/main/native/rust-core/src/providers/librivox.rs) holds the catalogue client (LibriVox's JSON feed API; links resolved
 through the book page's feed link or archive.org's item metadata) and the plan: one plain
 MP3 part per section with `join_parts`, a chapter per section. The pipeline joins them
 into one AAC M4B (chapter times taken from the files, titles from the sections) or, for

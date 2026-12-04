@@ -1,5 +1,10 @@
 # Connected mode — the app as a client of LibriSync Server
 
+> This is the canonical spec of the contract between the LibriSync app and LibriSync
+> Server. The server side lives in this repository; the app side (everything under
+> "App side" below) lives in the [LibriSync app repository](https://github.com/Promises/LibriSync).
+> File paths in the app sections are relative to that repository and link into it.
+
 **Status: design, approved direction 2026-11-29.** The Android app can connect to a
 LibriSync Server and become its client and remote: the server owns the store accounts,
 licences, pacing and decryption; the phone browses the server's library, asks the server
@@ -46,7 +51,7 @@ Actions:
 path whose file exists ⇒ on phone (the same rule `LibraryScreen` uses today), matched by
 product id, regardless of whether it was downloaded in standalone or connected mode.
 
-## Server additions (all under `/api/v1`, documented in `API.md`)
+## Server additions (all under `/api/v1`, documented in [API.md](API.md))
 
 ### Devices and pairing
 
@@ -63,7 +68,7 @@ type DeviceView = { id: string; name: string; platform: string; createdAt: strin
 | GET | `/devices/me` | device | `DeviceView` (lets the app verify its token) |
 
 Device auth: `Authorization: Bearer <token>`. Device tokens may use only what the app
-uses (an allow-list, API.md "What a device token may do"): the library, covers, files and
+uses (an allow-list, [API.md](API.md) "What a device token may do"): the library, covers, files and
 device plans; getting books onto the server; their own wants; the store accounts and
 their sign-in flows; providers, status, health, queue, history, wanted and events.
 Settings, notifications, logs, tasks, device administration, the LibriVox shelf, queue
@@ -93,9 +98,9 @@ The web UI shows, per book, which devices want it (small "→ Pixel 6" chip), an
 ## App side
 
 ### Build flag and transport
-- `app.config.js`: `extra.enableServerMode` from `ENABLE_SERVER_MODE`, on unless it is
+- [`app.config.js`](https://github.com/Promises/LibriSync/blob/main/app.config.js): `extra.enableServerMode` from `ENABLE_SERVER_MODE`, on unless it is
   `false` (GitHub and Play builds alike).
-- A config plugin (`plugins/withServerModeCleartext.js`) adds
+- A config plugin ([`plugins/withServerModeCleartext.js`](https://github.com/Promises/LibriSync/blob/main/plugins/withServerModeCleartext.js)) adds
   `android:usesCleartextTraffic="true"` **only when the flag is on**, and the camera
   permission (QR pairing) follows the same flag.
 - Deep link `librisync://pair?url=…&code=…` (scheme already exists) opens the pairing
@@ -103,13 +108,13 @@ The web UI shows, per book, which devices want it (small "→ Pixel 6" chip), an
 
 ### Connection state
 - Server URL + device token in **SecureStore**; mode + server name/version in app settings.
-- `src/services/server/` — typed client for the endpoints above (fetch with Bearer),
+- [`src/services/server/`](https://github.com/Promises/LibriSync/tree/main/src/services/server) — typed client for the endpoints above (fetch with Bearer),
   connection context (`ServerContext`), and the move/pause logic for phone accounts.
 - Paused phone accounts: every phone-side sync/auto-download path (TS `providerAccounts`,
   `LibrarySyncWorker`, `AutoDownloadWorker`) skips while connected.
 
 ### Downloads to the phone
-- A Rust provider **`ProviderId::Librisync`** (`providers/librisync.rs`) whose credential
+- A Rust provider **`ProviderId::Librisync`** ([`providers/librisync.rs`](https://github.com/Promises/LibriSync/blob/main/native/rust-core/src/providers/librisync.rs)) whose credential
   blob is `{ server_url, device_token }`. Its `download_plan` calls
   `GET /books/{id}/device-plan`, upserts the book's metadata into the phone DB
   (`queries::insert_store_book`, so the Kotlin path builder has author/series/title for the
@@ -140,9 +145,9 @@ The web UI shows, per book, which devices want it (small "→ Pixel 6" chip), an
 
 Keeps "on phone" honest in both modes: the phone's record of downloaded books (a
 completed task **with** an output path) is checked against the download folder, and
-audio files already in the folder are adopted. Native: `reconcile/DownloadReconciler.kt`
-(matching and policy, JVM-tested, in `reconcile/DownloadMatching.kt`); JS:
-`src/services/reconcile.ts`.
+audio files already in the folder are adopted. Native: [`reconcile/DownloadReconciler.kt`](https://github.com/Promises/LibriSync/blob/main/modules/expo-rust-bridge/android/src/main/java/expo/modules/rustbridge/reconcile/DownloadReconciler.kt)
+(matching and policy, JVM-tested, in [`reconcile/DownloadMatching.kt`](https://github.com/Promises/LibriSync/blob/main/modules/expo-rust-bridge/android/src/main/java/expo/modules/rustbridge/reconcile/DownloadMatching.kt)); JS:
+[`src/services/reconcile.ts`](https://github.com/Promises/LibriSync/blob/main/src/services/reconcile.ts).
 
 - **Verify.** Each recorded download's output path is looked up in one tree walk
   (SAF `DocumentsContract` child queries with a projection), else queried directly (it
@@ -165,7 +170,7 @@ audio files already in the folder are adopted. Native: `reconcile/DownloadReconc
   never guessed**. Files beside a linked book's file (its other chapters) aren't given to
   another book unless they match it strongly. Books being downloaded are skipped.
   **Books the user cleared** ("Mark as not downloaded", "Remove from phone") are recorded
-  (`reconcile/UserClearedBooks.kt`) and skipped by automatic discovery; a manual scan may
+  ([`reconcile/UserClearedBooks.kt`](https://github.com/Promises/LibriSync/blob/main/modules/expo-rust-bridge/android/src/main/java/expo/modules/rustbridge/reconcile/UserClearedBooks.kt)) and skipped by automatic discovery; a manual scan may
   relink them (`Options.relinkUserCleared`), and a new download or a hand-picked file
   removes the record. Before applying anything the run re-reads the download tasks and
   skips books that started downloading or changed since its snapshot.
@@ -184,7 +189,7 @@ audio files already in the folder are adopted. Native: `reconcile/DownloadReconc
   (including choosing a folder) only report. The Library patches the affected rows in
   place after a run that changed something; it doesn't reload or lose its scroll position.
 - **Details.** Every run except a refused `busy` one (app or daily worker) overwrites
-  `files/last-download-scan.json` (`reconcile/DownloadScanReport.kt`): when, mode
+  `files/last-download-scan.json` ([`reconcile/DownloadScanReport.kt`](https://github.com/Promises/LibriSync/blob/main/modules/expo-rust-bridge/android/src/main/java/expo/modules/rustbridge/reconcile/DownloadScanReport.kt)): when, mode
   (`standalone` / `server` / `verifyOnly`), folder, abort reason, counts, and lists of
   linked / missing / ambiguous (each candidate with its matcher score) / unmatched /
   duplicates / present / unverifiable (with reason), each capped at 2000 with a
@@ -202,7 +207,7 @@ audio files already in the folder are adopted. Native: `reconcile/DownloadReconc
 
 Also: Android's `Directory.pickDirectoryAsync` can throw "Attempting to launch an
 unregistered ActivityResultLauncher" after the activity was recreated under a surviving
-JS runtime. `src/utils/pickDirectory.ts` then falls back to the module's
+JS runtime. [`src/utils/pickDirectory.ts`](https://github.com/Promises/LibriSync/blob/main/src/utils/pickDirectory.ts) then falls back to the module's
 `pickDirectoryNative()` (`ACTION_OPEN_DOCUMENT_TREE` via `OnActivityResult`, persisted
 read/write permission); cancelling either picker is not an error.
 

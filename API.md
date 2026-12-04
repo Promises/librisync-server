@@ -1,6 +1,6 @@
 # LibriSync Server — HTTP API (v1)
 
-The contract between `server/src` (backend) and `server/web` (UI). JSON in and out,
+The contract between `src/` (backend) and `web/` (UI). JSON in and out,
 `camelCase` keys, timestamps are RFC 3339 UTC strings, ids are strings unless noted.
 
 **URL base.** With `LIBRISYNC_URL_BASE` set (e.g. `/librisync`), every path below — the
