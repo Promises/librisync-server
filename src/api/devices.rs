@@ -16,7 +16,7 @@ use crate::devices::{self, DeviceView};
 use crate::error::{ApiError, ApiResult, JsonBody};
 use crate::net::Client;
 use crate::queue::{self, Priority};
-use crate::state::AppState;
+use crate::state::{AppState, PairingSource};
 
 fn device_of(p: &Principal) -> ApiResult<&DeviceView> {
     p.device.as_ref().ok_or_else(|| ApiError::forbidden("Only a paired device can do this"))
@@ -35,9 +35,12 @@ fn require_admin(p: &Principal) -> ApiResult<()> {
 pub struct PairingCode {
     code: String,
     expires_at: String,
-    /// The external URL (`LIBRISYNC_APPLICATION_URL` or Settings → General) when set:
-    /// the address to put in the QR code instead of the one the browser is on.
+    /// The address to put in the QR code instead of the one the browser is on, when the
+    /// server knows one ([`crate::state::App::pairing_url`]).
     url: Option<String>,
+    /// Where `url` comes from: `environment` (`LIBRISYNC_APPLICATION_URL`), `tailscale`
+    /// or `setting` (Settings → General → External URL); `null` with `url`.
+    url_source: Option<PairingSource>,
 }
 
 pub async fn create_pairing(
@@ -47,7 +50,8 @@ pub async fn create_pairing(
     require_admin(&principal)?;
     let (code, expires_at) = devices::create_pairing_code(&app.db).await?;
     tracing::info!("Pairing code issued (valid until {expires_at})");
-    Ok(Json(PairingCode { code, expires_at, url: app.external_url() }))
+    let (url, url_source) = app.pairing_url().unzip();
+    Ok(Json(PairingCode { code, expires_at, url, url_source }))
 }
 
 /// `GET /devices/pairing/qr`: an SVG QR code of a fresh pairing link

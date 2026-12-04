@@ -81,6 +81,10 @@ pub async fn check(app: &AppState) -> Vec<HealthItem> {
         Ok(Err(e)) => items.push(HealthItem::new("disk", "notice", format!("Could not read free space: {e}"))),
     }
 
+    if let Some((kind, message)) = app.tailscale().health() {
+        items.push(HealthItem::new("tailscale", kind, message));
+    }
+
     let now = time::now();
     match sqlx::query_as::<_, AccountHealth>(
         "SELECT a.account_id, a.account_name, COALESCE(s.auth_status, 'unknown') AS auth_status,

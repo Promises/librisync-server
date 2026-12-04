@@ -30,6 +30,7 @@ mod scheduler;
 mod settings;
 mod state;
 mod sync;
+mod tailscale;
 mod template;
 mod time;
 mod web;
@@ -205,6 +206,10 @@ async fn start_background(app: &AppState) {
         });
     }
     tokio::spawn(queue::dispatch::run(app.clone()));
+    // Read Tailscale once before the health monitor's first look (bounded by the
+    // LocalAPI timeout; instant without a socket), then keep polling.
+    tailscale::refresh(app).await;
+    tokio::spawn(tailscale::run(app.clone()));
     tokio::spawn(health::monitor(app.clone()));
     scheduler::start(app).await;
 }

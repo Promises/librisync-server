@@ -63,10 +63,24 @@ type SystemStatus = {
   ffmpegVersion: string | null; isDocker: boolean; os: string;
   accounts: number; books: number; downloaded: number; queued: number;
   lockdown: boolean;   // LIBRISYNC_LOCKDOWN — see "Lockdown" below
+  tailscale: TailscaleStatus;
+};
+// A Tailscale container next to the server, read through tailscaled's socket
+// (LIBRISYNC_TAILSCALE_SOCKET) at start-up and then every 60 s (10 s while not usable).
+type TailscaleStatus = {
+  // off: no socket. starting: tailscaled is starting. running: on the tailnet.
+  // needsLogin: waiting for its login link or for machine approval.
+  // error: the socket can't be read, or tailscaled is stopped.
+  state: 'off' | 'starting' | 'running' | 'needsLogin' | 'error';
+  dnsName?: string;    // MagicDNS name, no trailing dot: "librisync.tail1234.ts.net"
+  url?: string;        // "https://<dnsName><URL base>", only when running, HTTPS certificates are
+                       // on and Tailscale Serve serves HTTPS on 443 for dnsName. The pairing address.
+  httpsServe: boolean; // Tailscale Serve serves HTTPS on 443 for dnsName
+  message?: string;    // what is missing, when something is (also a health item)
 };
 type HealthItem = { source: string; type: 'ok' | 'notice' | 'warning' | 'error'; message: string };
 // source: 'ffmpeg' | 'libraryDir' | 'disk' | 'downloads' (the queue is paused: "Downloads paused: …")
-//         | 'account:<id>' | 'notifications' | 'database'
+//         | 'account:<id>' | 'notifications' | 'database' | 'tailscale'
 type ScheduledTask = {
   name: 'sync' | 'backfill' | 'clientProfiles' | 'housekeeping';
   displayName: string; intervalMinutes: number;
@@ -77,7 +91,10 @@ type LogLine = { time: string; level: 'trace'|'debug'|'info'|'warn'|'error'; tar
 
 Health sources the backend reports: `ffmpeg` (missing/too old), `libraryDir` (missing /
 not writable), `disk` (< 2 GB free), `account:<id>` (auth expired, cooldown active, last
-sync failed), `notifications` (last delivery failed).
+sync failed), `notifications` (last delivery failed), `tailscale` (the socket is there but
+Tailscale isn't usable for pairing: not signed in or awaiting approval, MagicDNS or HTTPS
+certificates off, no HTTPS serve, stopped or unreachable — a `warning`; starting — a
+`notice`).
 
 **SSE `/api/v1/events`** (cookie or `?apikey=`). Event names and `data` payloads:
 
@@ -335,8 +352,8 @@ type DevicePlanView = { plan: DownloadPlan; book: BookView };   // DownloadPlan:
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
-| POST | `/api/v1/devices/pairing` | admin | → `PairingCode`. 8 characters from `ABCDEFGHJKMNPQRSTUVWXYZ23456789` (no 0/O, 1/I/L), valid 10 minutes, one use. `url` is the external URL (`LIBRISYNC_APPLICATION_URL`, else `general.externalUrl`) when set, else `null` (the UI then uses its own origin plus the URL base). The UI shows a QR code of `librisync://pair?url=<server url>&code=<code>` |
-| GET | `/api/v1/devices/pairing/qr` | admin (session or API key — the API key also under lockdown; never a device) | An SVG QR code (`image/svg+xml`, `Cache-Control: no-store`) of `librisync://pair?url=<public address>&code=<fresh code>`. Each request issues a new single-use code (10 min). With `?apikey=` it works as a plain link: open it in a browser, scan it with the app. The public address is the external URL when set (`LIBRISYNC_APPLICATION_URL`, else `general.externalUrl`); otherwise `X-Forwarded-Proto` (http/https) and `X-Forwarded-Host` (+ `X-Forwarded-Port`) from a trusted proxy, else `http://` and the request's `Host`; followed by the URL base |
+| POST | `/api/v1/devices/pairing` | admin | → `PairingCode` `{ code, expiresAt, url, urlSource }`. 8 characters from `ABCDEFGHJKMNPQRSTUVWXYZ23456789` (no 0/O, 1/I/L), valid 10 minutes, one use. `url` is the pairing address when the server knows one, by precedence: `LIBRISYNC_APPLICATION_URL` (`urlSource: "environment"`), the detected Tailscale HTTPS address (`TailscaleStatus.url`, `"tailscale"`), `general.externalUrl` (`"setting"`); else `url` and `urlSource` are `null` and the UI uses its own origin plus the URL base. The UI shows a QR code of `librisync://pair?url=<server url>&code=<code>` |
+| GET | `/api/v1/devices/pairing/qr` | admin (session or API key — the API key also under lockdown; never a device) | An SVG QR code (`image/svg+xml`, `Cache-Control: no-store`) of `librisync://pair?url=<public address>&code=<fresh code>`. Each request issues a new single-use code (10 min). With `?apikey=` it works as a plain link: open it in a browser, scan it with the app. The public address is the pairing address when known (as for `POST /devices/pairing`: `LIBRISYNC_APPLICATION_URL`, the Tailscale HTTPS address, `general.externalUrl`); otherwise `X-Forwarded-Proto` (http/https) and `X-Forwarded-Host` (+ `X-Forwarded-Port`) from a trusted proxy, else `http://` and the request's `Host`; followed by the URL base |
 | POST | `/api/v1/devices/pair` | *anon* (the code is the credential) **or** the API key | `{ code, name, platform? }` → `{ deviceId, token }`; or with `X-Api-Key` / `?apikey=` and `{ name, platform? }` (no code). See below |
 | GET | `/api/v1/devices` | admin | → `DeviceView[]` (revoked devices are not listed) |
 | DELETE | `/api/v1/devices/{id}` | admin | revoke → `204`; its token stops working at once (`401`) and its wants are deleted. `404` if unknown or already revoked |
@@ -489,8 +506,9 @@ type Settings = {
     instanceName: string; apiKey: string /* read-only */; logLevel: 'debug'|'info'|'warn';
     // The address phones and links use to reach this server ("https://example.com/librisync"):
     // absolute http(s), no credentials, query or fragment; a trailing slash is trimmed; null
-    // = work it out per request. Used for device-plan file URLs, the pairing `url` and the
-    // webhook `applicationUrl`. Missing from older settings = null.
+    // = work it out per request. Used for the pairing `url` (unless LIBRISYNC_APPLICATION_URL
+    // or a detected Tailscale address comes first) and the webhook `applicationUrl` (never the
+    // Tailscale address). Missing from older settings = null.
     externalUrl: string | null;
     // Read-only: LIBRISYNC_APPLICATION_URL is set. It then overrides externalUrl, which reads
     // back as the environment's value; a PUT keeps the stored value.
@@ -546,4 +564,4 @@ type AbsConfig = { url: string; apiKey: string; libraryId: string; pathPrefix?: 
 | POST | `/api/v1/notifications/test` | body = a `Notification` (unsaved allowed) → `{ ok, message }` |
 | POST | `/api/v1/notifications/abs/libraries` | `{url, apiKey, id?}` → `{ id, name, folders: string[] }[]`. With `id` of a saved Audiobookshelf connection, a masked `apiKey` (`"********"`) means "use the stored key" (only for the same server as the stored `url`) |
 
-Webhook payload (`applicationUrl` = the external URL, or `""`): `{ eventType, instanceName, applicationUrl, time, account?: {id, provider, name}, book?: {id, title, authors, series, seriesSequence, outputPath}, message }`.
+Webhook payload (`applicationUrl` = `LIBRISYNC_APPLICATION_URL`, else `general.externalUrl`, else `""`; never the Tailscale address, which only tailnet members can reach): `{ eventType, instanceName, applicationUrl, time, account?: {id, provider, name}, book?: {id, title, authors, series, seriesSequence, outputPath}, message }`.

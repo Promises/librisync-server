@@ -4,6 +4,9 @@
 # /config holds the database with your store credentials — treat it as a secret and
 # back it up. /audiobooks is where finished books land; point Audiobookshelf's library
 # at the same folder.
+#
+# To reach the server from outside your home over Tailscale, use
+# docker-compose.tailscale.yml instead (README "Away from home with Tailscale").
 services:
   librisync:
     image: ghcr.io/promises/librisync-server:latest

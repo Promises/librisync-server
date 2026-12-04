@@ -1,6 +1,7 @@
 import { AlertCircle, AlertTriangle, CheckCircle2, Info } from 'lucide-react';
 import { useAccounts, useHealth, useSystemStatus } from '../../api/queries';
-import type { AccountView, HealthItem } from '../../api/types';
+import type { AccountView, HealthItem, TailscaleStatus } from '../../api/types';
+import { Badge, type Tone } from '../../components/Badge';
 import { Card } from '../../components/Card';
 import { ErrorState, SkeletonRows } from '../../components/Feedback';
 import { formatDateTime, formatNumber, formatRelative } from '../../lib/format';
@@ -20,6 +21,7 @@ function sourceLabel(source: string, accounts: AccountView[] | undefined): strin
     libraryDir: 'Library folder',
     disk: 'Disk space',
     notifications: 'Notifications',
+    tailscale: 'Tailscale',
   };
   return names[source] ?? source;
 }
@@ -49,6 +51,36 @@ function HealthList({ items }: { items: HealthItem[] }) {
         );
       })}
     </ul>
+  );
+}
+
+const TAILSCALE_STATE: Record<TailscaleStatus['state'], { label: string; tone: Tone }> = {
+  off: { label: 'Not set up', tone: 'neutral' },
+  starting: { label: 'Starting', tone: 'info' },
+  running: { label: 'Connected', tone: 'success' },
+  needsLogin: { label: 'Needs sign-in', tone: 'warning' },
+  error: { label: 'Problem', tone: 'danger' },
+};
+
+/** System → Status: whether phones can pair over Tailscale, and if not, why. */
+function TailscaleFact({ tailscale }: { tailscale: TailscaleStatus }) {
+  const { label, tone } = TAILSCALE_STATE[tailscale.state];
+  const usable = tailscale.state === 'running' && tailscale.url;
+  return (
+    <dd className={styles.tailscale}>
+      <Badge tone={usable ? 'success' : tone}>{usable ? 'Phones pair over Tailscale' : label}</Badge>
+      {tailscale.url ? (
+        <a className={styles.path} href={tailscale.url} target="_blank" rel="noreferrer">
+          {tailscale.url}
+        </a>
+      ) : (
+        tailscale.dnsName && <span className={styles.path}>{tailscale.dnsName}</span>
+      )}
+      {tailscale.state === 'off' && (
+        <span className={styles.hint}>Run the Tailscale container next to LibriSync to pair phones from anywhere.</span>
+      )}
+      {tailscale.message && tailscale.state !== 'starting' && <span className={styles.hint}>{tailscale.message}</span>}
+    </dd>
   );
 }
 
@@ -93,6 +125,10 @@ export function StatusTab() {
                 {status.data.os}
                 {status.data.isDocker ? ' (Docker)' : ''}
               </dd>
+            </div>
+            <div>
+              <dt>Tailscale</dt>
+              <TailscaleFact tailscale={status.data.tailscale} />
             </div>
             <div>
               <dt>Config folder</dt>

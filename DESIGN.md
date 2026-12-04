@@ -52,7 +52,8 @@ Env: `LIBRISYNC_CONFIG_DIR` (default `/config`), `LIBRISYNC_LIBRARY_DIR` (defaul
 `LIBRISYNC_LOG` (default `info`), `FFMPEG_PATH` / `FFPROBE_PATH` (default from `PATH`),
 `LIBRISYNC_URL_BASE` (default empty: served at the root), `LIBRISYNC_TRUSTED_PROXIES`
 (default empty: trust nobody's `X-Forwarded-*`), `LIBRISYNC_APPLICATION_URL` (overrides the
-External URL setting; an invalid value is logged and ignored), `LIBRISYNC_LIBRIVOX_SEED` (LibriVox books to put on the shelf at
+External URL setting; an invalid value is logged and ignored), `LIBRISYNC_TAILSCALE_SOCKET`
+(default `/var/run/tailscale/tailscaled.sock`; see "Tailscale" below), `LIBRISYNC_LIBRIVOX_SEED` (LibriVox books to put on the shelf at
 start-up),
 `PUID`/`PGID`/`UMASK`/`TZ` (entrypoint only).
 
@@ -255,6 +256,19 @@ secret entered again, so a stored secret can never be redirected to another serv
   believed (cookie `Secure`, CSRF host check, the pairing QR's address; device-plan URLs
   are server-relative and don't depend on them). Forwarding headers from
   an untrusted peer are ignored, with a one-time log warning naming the peer.
+- **Tailscale** (`tailscale.rs`): with the official `tailscale/tailscale` container next to
+  the server and its socket shared read-only, the server reads tailscaled's LocalAPI
+  (`GET /localapi/v0/status?peers=false` and `/localapi/v0/serve-config`, HTTP/1.0 over the
+  unix socket with `Host: local-tailscaled.sock`, 5 s timeout) at start-up and every 60 s
+  (10 s while not usable), and caches the result; requests never wait for it. Only an
+  HTTPS serve on 443 for the node's MagicDNS name, with HTTPS certificates on, yields an
+  address (`https://<name><URL base>`). That address is the pairing address unless
+  `LIBRISYNC_APPLICATION_URL` is set — ahead of the External URL setting, because a phone on
+  the tailnet reaches the server from anywhere — but never the notification
+  `applicationUrl`, which people off the tailnet may follow. Everything short of usable is a
+  `tailscale` health item. `tailscale serve` *sets* `X-Forwarded-For` / `-Host` / `-Proto`
+  (the last only for HTTPS serves), so trusting the Tailscale container's address (not the
+  whole compose network, whose gateway carries published-port traffic) is enough.
 - **Failed credentials** (`authlimit.rs`, in memory): per client address and kind of
   credential, 5 free failures an hour, then waits of 1 s doubling to 60 s between attempts,
   and a 15-minute lockout at 20; a successful sign-in clears the address. Per user name,

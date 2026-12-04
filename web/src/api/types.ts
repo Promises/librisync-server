@@ -33,6 +33,22 @@ export type SystemStatus = {
   queued: number;
   /** LIBRISYNC_LOCKDOWN: changes need the web UI admin; this key/device is limited. */
   lockdown?: boolean;
+  /** A Tailscale container next to the server (README "Away from home with Tailscale"). */
+  tailscale: TailscaleStatus;
+};
+
+export type TailscaleState = 'off' | 'starting' | 'running' | 'needsLogin' | 'error';
+
+export type TailscaleStatus = {
+  state: TailscaleState;
+  /** The node's MagicDNS name, e.g. librisync.tail1234.ts.net. */
+  dnsName?: string;
+  /** https://<dnsName><URL base>: what phones pair with. Only when HTTPS serve works. */
+  url?: string;
+  /** `tailscale serve` serves HTTPS on 443 for dnsName. */
+  httpsServe: boolean;
+  /** What's wrong, when something is (also a health item). */
+  message?: string;
 };
 
 export type HealthType = 'ok' | 'notice' | 'warning' | 'error';
@@ -462,11 +478,18 @@ export type DeviceView = {
   lastSeen: Timestamp | null;
 };
 
+/** Where the pairing address comes from, in order of precedence. */
+export type PairingUrlSource = 'environment' | 'tailscale' | 'setting';
+
 export type PairingCode = {
   code: string;
   expiresAt: Timestamp;
-  /** LIBRISYNC_APPLICATION_URL when set; otherwise the QR uses the browser's origin. */
+  /**
+   * LIBRISYNC_APPLICATION_URL, else the detected Tailscale HTTPS address, else the External
+   * URL setting; null when none is known (the QR then uses the browser's origin).
+   */
   url: string | null;
+  urlSource: PairingUrlSource | null;
 };
 
 // ---- Errors ------------------------------------------------------------------------

@@ -16,6 +16,7 @@ use crate::health::{self, HealthItem};
 use crate::logging::{self, LogLine};
 use crate::scheduler::{self, ScheduledTask, TaskName};
 use crate::state::AppState;
+use crate::tailscale::TailscaleStatus;
 use crate::time;
 
 #[derive(Serialize)]
@@ -34,6 +35,8 @@ pub struct SystemStatus {
     queued: i64,
     /// `LIBRISYNC_LOCKDOWN`: changes need a signed-in admin; keys and devices are limited.
     lockdown: bool,
+    /// A Tailscale container next to the server, if any (`state: "off"` when none).
+    tailscale: TailscaleStatus,
 }
 
 fn is_docker() -> bool {
@@ -65,6 +68,7 @@ pub async fn status(State(app): State<AppState>) -> ApiResult<Json<SystemStatus>
         downloaded,
         queued,
         lockdown: app.cfg.lockdown,
+        tailscale: app.tailscale(),
     }))
 }
 

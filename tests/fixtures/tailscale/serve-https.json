@@ -1,0 +1,1 @@
+{"TCP":{"443":{"HTTPS":true}},"Web":{"librisync.tail1234.ts.net:443":{"Handlers":{"/":{"Proxy":"http://librisync:8383"}}}}}

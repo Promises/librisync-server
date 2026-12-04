@@ -155,6 +155,8 @@ export function useEvents(): EventStreamStatus {
       source.addEventListener('health', (e) => {
         const items = parse<HealthItem[]>(e);
         if (items) client.setQueryData(keys.health, items);
+        // Tailscale's row on System → Status changes along with its health.
+        void client.invalidateQueries({ queryKey: keys.status });
       });
 
       // Devices pairing or being revoked, and what they want, show on the Settings

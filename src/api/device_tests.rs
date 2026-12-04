@@ -624,6 +624,87 @@ async fn the_application_url_overrides_the_setting() {
     assert_eq!(admin(&app, "POST", "/api/v1/devices/pairing", None).await.json()["url"], "https://librisync.example.org");
 }
 
+/// Pairing: `LIBRISYNC_APPLICATION_URL` > the Tailscale HTTPS address > the External URL
+/// setting > the request. Notifications never get the Tailscale address.
+#[tokio::test]
+async fn a_detected_tailscale_address_is_the_pairing_address() {
+    use crate::net::Client;
+    use crate::tailscale::{running_for_tests, State, TailscaleStatus};
+    let (app, _dir) = test_app_configured(Default::default(), |cfg| cfg.url_base = "/librisync".into()).await;
+    let pairing = |app: AppState| async move {
+        let j = admin(&app, "POST", "/librisync/api/v1/devices/pairing", None).await.json();
+        (j["url"].clone(), j["urlSource"].clone())
+    };
+    assert_eq!(pairing(app.clone()).await, (Value::Null, Value::Null));
+    let status = admin(&app, "GET", "/librisync/api/v1/system/status", None).await.json();
+    assert_eq!(status["tailscale"], json!({ "state": "off", "httpsServe": false }));
+
+    // The setting alone.
+    let mut settings = admin(&app, "GET", "/librisync/api/v1/settings", None).await.json();
+    settings["general"]["externalUrl"] = json!("https://books.example.com/librisync");
+    assert_eq!(admin(&app, "PUT", "/librisync/api/v1/settings", Some(settings)).await.status, StatusCode::OK);
+    assert_eq!(pairing(app.clone()).await, (json!("https://books.example.com/librisync"), json!("setting")));
+
+    // Tailscale beats the setting for pairing (JSON and the QR's public address)…
+    let ts = "https://librisync.tail1234.ts.net/librisync";
+    app.set_tailscale(running_for_tests(ts));
+    assert_eq!(pairing(app.clone()).await, (json!(ts), json!("tailscale")));
+    let uri: axum::http::Uri = "/api/v1/devices/pairing/qr".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("host", "192.168.1.5:8383".parse().unwrap());
+    assert_eq!(super::files::public_base(&app, &Client::default(), &headers, &uri).unwrap(), ts);
+    let qr = admin(&app, "GET", "/librisync/api/v1/devices/pairing/qr", None).await;
+    assert_eq!((qr.status, qr.header("content-type")), (StatusCode::OK, Some("image/svg+xml")));
+    // …but notifications keep the External URL: not everyone who follows a link is on the tailnet.
+    assert_eq!(app.external_url().as_deref(), Some("https://books.example.com/librisync"));
+    let status = admin(&app, "GET", "/librisync/api/v1/system/status", None).await.json();
+    assert_eq!(status["tailscale"]["state"], "running");
+    assert_eq!(status["tailscale"]["url"], ts);
+    let tailscale_health = |app: AppState| async move {
+        let all = admin(&app, "GET", "/librisync/api/v1/health", None).await.json();
+        all.as_array().unwrap().iter().find(|h| h["source"] == "tailscale").cloned()
+    };
+    assert_eq!(tailscale_health(app.clone()).await, None);
+
+    // Not usable: health says why, and pairing falls back to the setting.
+    app.set_tailscale(TailscaleStatus::problem(State::NeedsLogin, "warning", "Tailscale isn't signed in yet"));
+    let item = tailscale_health(app.clone()).await.expect("a tailscale health item");
+    assert_eq!((item["type"].as_str(), item["message"].as_str()), (Some("warning"), Some("Tailscale isn't signed in yet")));
+    assert_eq!(pairing(app.clone()).await.1, json!("setting"));
+
+    // The environment variable beats Tailscale.
+    let (app, _dir) = test_app_configured(Default::default(), |cfg| cfg.application_url = Some("https://env.example.org".into())).await;
+    app.set_tailscale(running_for_tests("https://librisync.tail1234.ts.net"));
+    let j = admin(&app, "POST", "/api/v1/devices/pairing", None).await.json();
+    assert_eq!((j["url"].as_str(), j["urlSource"].as_str()), (Some("https://env.example.org"), Some("environment")));
+}
+
+/// `tailscale serve` proxies with `X-Forwarded-Host` (the ts.net name), `X-Forwarded-Proto:
+/// https` (HTTPS serves only) and `X-Forwarded-For` (the tailnet peer), each set — not
+/// appended — by tailscaled.
+#[test]
+fn requests_through_tailscale_serve_are_https_when_the_proxy_is_trusted() {
+    use crate::net::{resolve, TrustedProxies};
+    let mut h = HeaderMap::new();
+    h.insert("host", "librisync.tail1234.ts.net".parse().unwrap());
+    h.insert("x-forwarded-host", "librisync.tail1234.ts.net".parse().unwrap());
+    h.insert("x-forwarded-proto", "https".parse().unwrap());
+    h.insert("x-forwarded-for", "100.101.102.104".parse().unwrap());
+    h.insert("tailscale-user-login", "someone@example.com".parse().unwrap());
+    let proxy = Some("172.16.83.10".parse().unwrap());
+    let trusted = TrustedProxies::parse("172.16.83.10").unwrap();
+    let c = resolve(proxy, &h, &trusted);
+    assert_eq!(c.ip, Some("100.101.102.104".parse().unwrap()));
+    assert!(c.https);
+    assert_eq!(c.forwarded_host.as_deref(), Some("librisync.tail1234.ts.net"));
+    // Not trusted: plain http from the proxy's address.
+    let c = resolve(proxy, &h, &TrustedProxies::default());
+    assert_eq!((c.ip, c.https), (proxy, false));
+    // An HTTP (not HTTPS) serve sends no X-Forwarded-Proto: http.
+    h.remove("x-forwarded-proto");
+    assert!(!resolve(proxy, &h, &trusted).https);
+}
+
 async fn settle(app: &AppState) {
     crate::queue::dispatch::dispatch_once(app).await.unwrap();
     for _ in 0..200 {
