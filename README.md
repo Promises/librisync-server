@@ -12,7 +12,8 @@ public-domain **LibriVox** books you put on its shelf.
   settings, notifications and system status. There is also a REST API with an API key,
   plus webhook, Apprise and Audiobookshelf hooks.
 
-It shares its Rust core with the [LibriSync](../README.md) Android app.
+It shares its Rust core with the [LibriSync](https://github.com/Promises/LibriSync) Android
+app, which can also connect to it as a client and remote (see [CONNECTED_MODE.md](CONNECTED_MODE.md)).
 
 ![LibriSync Server library view](docs/library.png)
 
@@ -20,20 +21,16 @@ It shares its Rust core with the [LibriSync](../README.md) Android app.
 
 **New to Docker?** Follow the step-by-step [Getting started guide](GETTING_STARTED.md) instead.
 
-No prebuilt image is published; you build it from this repository. Docker builds for
-whatever architecture it runs on (amd64 or arm64).
-
-```bash
-git clone https://github.com/Promises/LibriSync.git && cd LibriSync
-docker build -f server/Dockerfile -t librisync-server .
-```
-
-Then run it, e.g. with compose (`server/docker-compose.example.yml` builds the image itself):
+Images for linux/amd64 and linux/arm64 are published at
+`ghcr.io/promises/librisync-server` (`latest`, or a version such as `0.1.0`). Save this as
+`docker-compose.yml` (or copy [`docker-compose.example.yml`](docker-compose.example.yml)),
+change the audiobooks folder, then `docker compose up -d`:
 
 ```yaml
 services:
   librisync:
-    image: librisync-server
+    image: ghcr.io/promises/librisync-server:latest
+    container_name: librisync
     environment:
       - PUID=1000
       - PGID=1000
@@ -54,6 +51,10 @@ nobody else who can reach a fresh server can claim it. Then **Accounts → Add a
 **`/config` holds your store credentials** (the Audible device registration, the
 Libro.fm and Chirp tokens), so treat it as a secret and back it up. Point
 Audiobookshelf's library at the same folder you mount as `/audiobooks`.
+
+**Updating:** back up `/config`, then `docker compose pull && docker compose up -d`. Pin a
+version (`:0.1.0`) instead of `:latest` if you'd rather update deliberately; the
+[changelog](CHANGELOG.md) says what changed.
 
 ## Signing in
 
@@ -219,7 +220,7 @@ services:
     # … your normal instance, unchanged …
 
   librisync-review:
-    image: librisync-server
+    image: ghcr.io/promises/librisync-server:latest
     container_name: librisync-review
     environment:
       - PUID=1000
@@ -282,19 +283,80 @@ Send the API key (shown under **Settings → General**) as `X-Api-Key` or `?apik
 health check. The full contract is
 in [API.md](API.md); the design and its reasoning are in [DESIGN.md](DESIGN.md).
 
-## Building
+## Building from source
 
 ```bash
-# Image (from the repository root; the server depends on native/rust-core)
-docker build -f server/Dockerfile -t librisync-server .
+git clone https://github.com/Promises/librisync-server.git && cd librisync-server
 
-# Local development
-cd server/web && npm ci && npm run dev     # UI on :5173, proxies /api to :8383
-cd server && cargo run                     # needs ffmpeg ≥ 4.4 with libmp3lame on PATH
-                                           # set LIBRISYNC_CONFIG_DIR / LIBRISYNC_LIBRARY_DIR
-                                           # to writable folders
+# Image, for the architecture you build on (fetches the Rust core from GitHub)
+docker build -t librisync-server .
 ```
+
+To run your own build with compose, replace the `image:` line with `build: .` (the
+example file has it commented out). Build on (or for) the machine that runs it: avoid
+cross-building another architecture under QEMU, where compiling Rust is slow and has
+segfaulted rustc for this project.
+
+Local development needs Rust (stable), Node.js 22 and ffmpeg ≥ 4.4 with libmp3lame:
+
+```bash
+(cd web && npm ci && npm run build)        # the binary embeds web/dist: build it first
+cargo run                                  # set LIBRISYNC_CONFIG_DIR and LIBRISYNC_LIBRARY_DIR
+                                           # to writable folders
+(cd web && npm run dev)                    # optional: UI on :5173 with hot reload,
+                                           # proxying /api to :8383
+cargo test                                 # CI runs these three
+cargo clippy --all-targets -- -D warnings
+(cd web && npm run lint)
+```
+
+### Updating the core
+
+The Audible, Libro.fm, Chirp and LibriVox clients, the download pipeline and the core
+database live in the LibriSync app repository
+([`native/rust-core`](https://github.com/Promises/LibriSync/tree/main/native/rust-core)).
+This repository uses it as a git dependency pinned to one commit, so a core change only
+reaches the server when the pin moves:
+
+1. Push the core change to `main` of [Promises/LibriSync](https://github.com/Promises/LibriSync)
+   and note the commit hash.
+2. Change `rev` on the `rust-core` line of `Cargo.toml` to the full hash.
+3. `cargo update -p rust-core` — this moves only the core in `Cargo.lock`. If the core
+   changed its own dependencies, check the lock diff stays small.
+4. `cargo test` and `cargo clippy --all-targets -- -D warnings`, then commit
+   `Cargo.toml` and `Cargo.lock` together.
+
+The server **must use the same `sqlx` (0.7) and `reqwest` (0.11) majors as the core**: two
+`libsqlite3-sys` versions won't link, and `rust_core::pipeline::run` takes the core's
+`reqwest::Client`. If the core moves to a new major, move `Cargo.toml` with it in the same
+commit. Server-only tables belong in `migrations/` (they live in `server.db`); never add
+them to the core's migrations.
+
+To try an unpushed core change, point the dependency at a local checkout for a while
+(`rust-core = { path = "../LibriSync/native/rust-core" }`) and don't commit that.
+
+## Releases
+
+Bump `version` in `Cargo.toml`, add a `## vX.Y.Z` section to [CHANGELOG.md](CHANGELOG.md),
+commit, then tag and push:
+
+```bash
+git tag -a vX.Y.Z -m "LibriSync Server vX.Y.Z" && git push origin vX.Y.Z
+```
+
+The **Image and release** workflow checks that the tag matches `Cargo.toml` and the
+changelog, builds the image natively for linux/amd64 and linux/arm64, publishes it as
+`ghcr.io/promises/librisync-server` with the tags `X.Y.Z`, `X.Y` and `latest`, and creates
+a GitHub release whose notes are that changelog section. Running the workflow by hand
+(Actions → Image and release → Run workflow) publishes the current branch as `edge`, with
+no release.
 
 ## Not supported (yet)
 
 Audible's Widevine/xHE-AAC and Dolby Atmos editions; multiple users; Postgres.
+
+## License
+
+GPL-3.0-or-later; see [LICENSE](LICENSE) and [NOTICE](NOTICE). LibriSync Server is part of
+the LibriSync project, whose core is a Rust port of
+[Libation](https://github.com/rmcrackan/Libation).

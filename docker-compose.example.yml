@@ -1,16 +1,15 @@
-# Example deployment. Copy to docker-compose.yml and adjust the paths, then
-# `docker compose up -d --build`. No prebuilt image is published: the image is built
-# from this repository (the build context is the repository root, one level up).
+# Example deployment. Copy to docker-compose.yml, change the two folders on the left of
+# the colons under `volumes`, then `docker compose up -d`.
 #
 # /config holds the database with your store credentials — treat it as a secret and
 # back it up. /audiobooks is where finished books land; point Audiobookshelf's library
 # at the same folder.
 services:
   librisync:
-    image: librisync-server
-    build:
-      context: ..
-      dockerfile: server/Dockerfile
+    image: ghcr.io/promises/librisync-server:latest
+    # To build the image from a checkout of this repository instead, replace the
+    # `image:` line above with:
+    # build: .
     container_name: librisync
     environment:
       - PUID=1000

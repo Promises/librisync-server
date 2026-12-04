@@ -1,7 +1,7 @@
 # Getting started with LibriSync Server
 
 A step-by-step guide for people who have barely used Docker and never used git. It takes
-about half an hour, most of it waiting for the first build.
+about fifteen minutes.
 
 **What you end up with:** a program running on a computer at home that keeps your
 Audible, Libro.fm and Chirp books downloaded as normal audio files, with a web page to
@@ -10,12 +10,12 @@ manage it and (optionally) the LibriSync phone app connected to it.
 ## What you need
 
 - **A computer that stays on.** A home server, a NAS that runs Docker (Synology, Unraid,
-  …), or a normal Windows/Mac/Linux PC. It needs:
-  - about **4 GB of free memory while building** (about 1 GB while running)
-  - **10 GB of free disk** for the build, plus room for your audiobooks
+  …), a Raspberry Pi 4 or 5 with a 64-bit system, or a normal Windows/Mac/Linux PC. It
+  needs about **1 GB of free memory** and room for your audiobooks.
 - **Your store logins** (Audible, Libro.fm and/or Chirp).
 
-You don't need git or any programming knowledge.
+You don't need git or any programming knowledge: the server comes ready-made, and Docker
+downloads it for you.
 
 ## 1. Install Docker
 
@@ -39,65 +39,76 @@ docker compose version
 Both should print a version number. If the second one says "unknown command", update
 Docker.
 
-## 2. Download LibriSync
+## 2. Make a folder for LibriSync
 
-1. Go to <https://github.com/Promises/LibriSync>.
-2. Click the green **Code** button → **Download ZIP**.
-3. Unzip it. You get a folder called `LibriSync-main`; rename it to `librisync` and put
-   it somewhere convenient, for example `C:\librisync` or `~/librisync`. Inside is a folder
-   called `server`.
+Make a folder that will hold LibriSync's settings file, for example `C:\librisync` on
+Windows or `librisync` in your home folder on Mac/Linux. Inside it, make a folder called
+`config`.
 
-## 3. Choose where things are stored
-
-The server needs two folders of its own. Make them **outside** the `librisync` folder you
-just downloaded, for example `C:\LibriSyncData\config` and `D:\Audiobooks`, so you can
-replace the download later without touching your data:
+Decide where the finished **audiobooks** should go, for example `D:\Audiobooks` or
+`/home/me/Audiobooks`. It can be a folder you already have.
 
 | Folder | What's in it |
 |---|---|
 | **config** | its database, settings and **your store logins**. Keep it private and back it up. |
 | **audiobooks** | the finished books. If you use Audiobookshelf or Plex, point them at this folder too. |
 
-1. In the `server` folder, make a copy of `docker-compose.example.yml` and name the copy
-   `docker-compose.yml`.
-2. Open `docker-compose.yml` in any text editor (Notepad is fine) and change these two
-   lines to your two folders:
+## 3. Save the settings file
+
+In the `librisync` folder, create a text file called **`docker-compose.yml`** (Notepad is
+fine; make sure it doesn't end up as `docker-compose.yml.txt`) and paste this into it:
+
+```yaml
+services:
+  librisync:
+    image: ghcr.io/promises/librisync-server:latest
+    container_name: librisync
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Etc/UTC
+    volumes:
+      - ./config:/config
+      - /path/to/audiobooks:/audiobooks
+    ports:
+      - "8383:8383"
+    restart: unless-stopped
+```
+
+Then change three things:
+
+1. **The audiobooks line.** Replace `/path/to/audiobooks` with your audiobooks folder.
+   Only change the part **before** the colon, and use forward slashes `/` even on Windows:
 
    ```yaml
          - ./config:/config
-         - /path/to/audiobooks:/audiobooks
-   ```
-
-   For example on Windows:
-
-   ```yaml
-         - C:/LibriSyncData/config:/config
          - D:/Audiobooks:/audiobooks
    ```
 
-   or on Linux `- /home/me/librisync-data/config:/config` and
-   `- /home/me/Audiobooks:/audiobooks`. Only change the part **before** the colon, and use
-   forward slashes `/` even on Windows.
-3. Change `TZ=Etc/UTC` to your time zone, e.g. `TZ=Europe/Oslo` or `TZ=America/New_York`.
-4. **Linux/NAS only:** set `PUID` and `PGID` to your user's ids (run `id` in a terminal and
+   or on Linux `- /home/me/Audiobooks:/audiobooks`. Leave `./config:/config` as it is: it
+   means "the `config` folder next to this file". (You can also give a full path there,
+   e.g. `- C:/librisync/config:/config`.)
+2. **Your time zone.** Change `TZ=Etc/UTC` to yours, e.g. `TZ=Europe/Oslo` or
+   `TZ=America/New_York`. It decides when night-time downloads happen.
+3. **Linux/NAS only:** set `PUID` and `PGID` to your user's ids (run `id` in a terminal and
    use the `uid` and `gid` numbers), so the books are saved as you, not as some other user.
+   On Windows and Mac, leave them at `1000`.
 
-Leave everything else as it is. Keep a copy of your edited `docker-compose.yml` somewhere
-safe; you'll need it when updating.
+Leave everything else as it is. The indentation (spaces at the start of the lines)
+matters: keep it exactly as above.
 
-## 4. Build and start it
+## 4. Start it
 
-In the terminal, go to the `server` folder and start it:
+In the terminal, go to the `librisync` folder and start it:
 
 ```
-cd C:\librisync\server          # Windows (use your own path)
-cd ~/librisync/server           # Mac / Linux
-docker compose up -d --build
+cd C:\librisync          # Windows (use your own path)
+cd ~/librisync           # Mac / Linux
+docker compose up -d
 ```
 
-The **first time takes 10–20 minutes**: Docker downloads its tools and builds the server
-from the source code. Lots of text scrolls past; that's normal. When it finishes you get
-your prompt back and `docker ps` shows a container called `librisync`.
+The first time, Docker downloads the server (about 200 MB), which takes a minute or
+two. When you get your prompt back, `docker ps` shows a container called `librisync`.
 
 ## 5. Open the web page and create your login
 
@@ -141,7 +152,7 @@ outside your home needs a VPN or a reverse proxy with HTTPS; see "Behind nginx" 
 
 ## Everyday use
 
-| You want to… | Run this in the `server` folder |
+| You want to… | Run this in the `librisync` folder |
 |---|---|
 | see if it's running | `docker ps` |
 | read what it's doing | `docker compose logs --tail 100 librisync` |
@@ -153,22 +164,29 @@ It starts by itself when the computer reboots.
 ## Updating
 
 1. **Back up your `config` folder** (just copy it somewhere).
-2. In the old `server` folder, stop the server: `docker compose down`.
-3. Download the ZIP again (step 2), and replace your `librisync` folder with the new one.
-4. Put your saved `docker-compose.yml` back into the new `server` folder.
-5. In the `server` folder: `docker compose up -d --build`.
+2. In the `librisync` folder:
 
+   ```
+   docker compose pull
+   docker compose up -d
+   ```
+
+The first command downloads the newest version, the second restarts the server on it.
 Your books, logins and settings live in your own `config` and audiobooks folders, so they
-carry over untouched.
+carry over untouched. What changed in each version is in the
+[changelog](CHANGELOG.md).
 
 ## If something goes wrong
 
-- **The build stops with an error about memory** ("killed", "out of memory"): give
-  Docker more memory (Docker Desktop → Settings → Resources) and try again.
+- **"no matching manifest" when starting:** your computer's system isn't one the image
+  is made for. It needs 64-bit Intel/AMD or 64-bit ARM (on a Raspberry Pi, a 64-bit
+  Raspberry Pi OS).
 - **"port is already allocated":** something else uses port 8383. In `docker-compose.yml`
   change `"8383:8383"` to e.g. `"8390:8383"` and open `http://localhost:8390` instead.
-- **Books don't appear in the audiobooks folder** and the log says "permission denied":
-  fix `PUID`/`PGID` (step 3.4) or the folder's permissions, then
+- **"yaml: line …" or "did not find expected key":** the indentation in
+  `docker-compose.yml` got mixed up. Paste the file again from step 3 and redo the changes.
+- **Books don't appear in the audiobooks folder** and the log says "permission denied"
+  or "not writable": fix `PUID`/`PGID` (step 3) or the folder's permissions, then
   `docker compose up -d`.
 - **The web page asks for a setup code again after a restart:** a new code is printed at
   every start until you've created your login. Read it from the log again.
@@ -176,5 +194,6 @@ carry over untouched.
   downloads in a short time. The server pauses Audible for a day by itself. Don't retry
   by hand; it only makes the block last longer.
 
-Still stuck? Open an issue on GitHub with the output of
-`docker compose logs --tail 200 librisync` (check it first for anything private).
+Still stuck? Open an issue at <https://github.com/Promises/librisync-server/issues> with
+the output of `docker compose logs --tail 200 librisync` (check it first for anything
+private).
