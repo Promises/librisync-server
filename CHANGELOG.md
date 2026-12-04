@@ -3,6 +3,24 @@
 Each release is a git tag `vX.Y.Z`. Its section here becomes the GitHub release notes,
 and the image is published as `ghcr.io/promises/librisync-server:X.Y.Z`.
 
+## v0.2.0
+
+Unreleased.
+
+- **Tailscale support.** Run the official `tailscale/tailscale` container next to LibriSync
+  (see `docker-compose.tailscale.yml` and README "Away from home with Tailscale") and phones
+  pair over the server's private `https://<name>.<tailnet>.ts.net` address, reachable from
+  anywhere without opening a port. LibriSync finds Tailscale through its socket
+  (`LIBRISYNC_TAILSCALE_SOCKET`) and puts that address into the pairing QR code by itself;
+  only `LIBRISYNC_APPLICATION_URL` takes precedence. Notification links keep using the
+  External URL.
+- System → Status shows Tailscale's state and address, and health explains what is missing
+  (sign-in, HTTPS certificates, Tailscale Serve).
+- The pairing panel says when phones pair over Tailscale, and the pairing response has a
+  new `urlSource` field saying where its address comes from.
+- A step-by-step "Use it away from home with Tailscale" chapter in the getting started
+  guide.
+
 ## v0.1.0
 
 The first standalone release of LibriSync Server, the self-hosted companion to the

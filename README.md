@@ -98,7 +98,8 @@ they run **one at a time** whatever the concurrency setting says.
 | `LIBRISYNC_LOG` | from the UI | e.g. `debug`; overrides the UI's log level |
 | `LIBRISYNC_URL_BASE` | — | serve everything under a sub-path, e.g. `/librisync` (see [Behind nginx](#behind-nginx)) |
 | `LIBRISYNC_TRUSTED_PROXIES` | — | comma-separated IPs/CIDRs of your reverse proxy; only these may set `X-Forwarded-*` |
-| `LIBRISYNC_APPLICATION_URL` | — | the public URL; overrides **Settings → General → External URL** |
+| `LIBRISYNC_APPLICATION_URL` | — | the public URL; overrides **Settings → General → External URL**, and the Tailscale address for pairing |
+| `LIBRISYNC_TAILSCALE_SOCKET` | `/var/run/tailscale/tailscaled.sock` | where to find a Tailscale container's socket (see [Away from home with Tailscale](#away-from-home-with-tailscale)); nothing there = no Tailscale |
 | `LIBRISYNC_LOCKDOWN` | `false` | `true`: only a signed-in admin in the web UI may change anything; the API key and paired phones can browse, download and get books onto the server, nothing else. For a demo / review instance — see below |
 | `LIBRISYNC_LIBRIVOX_SEED` | — | LibriVox books to put on the shelf at start-up: ids or links separated by commas or newlines, or `@/path/to/file` with one per line (`#` starts a comment). See [A separate demo / review instance](#a-separate-demo--review-instance) |
 
@@ -162,6 +163,18 @@ the pairing panel uses the browser's address. `LIBRISYNC_APPLICATION_URL`, when 
 overrides the setting (the field then shows it read-only); an invalid one is ignored with a
 warning in the log, not a failed start.
 
+Which address is used where:
+
+| | Pairing (QR code, `POST /devices/pairing`) | Notifications (`applicationUrl`) |
+|---|---|---|
+| 1 | `LIBRISYNC_APPLICATION_URL` | `LIBRISYNC_APPLICATION_URL` |
+| 2 | the detected [Tailscale](#away-from-home-with-tailscale) HTTPS address | External URL setting |
+| 3 | External URL setting | — (empty) |
+| 4 | worked out from the request / the browser's address | |
+
+Tailscale addresses are only reachable from inside your tailnet, so they never go into
+notification links.
+
 **Failed sign-ins** are limited per client address: after 5 failures within an hour each
 further attempt has to wait (1 s, doubling to 60 s), and 20 lock the address out for 15
 minutes (`429` with `Retry-After`). API keys, device tokens, pairing codes and the setup
@@ -205,6 +218,53 @@ fail2ban expands the `logpath` glob when it starts, and a new file begins each d
 the jail daily (`fail2ban-client reload librisync`, e.g. from cron), or ship the
 container's stdout to journald and use `backend = systemd` instead. The address in the log
 is the real client only when `LIBRISYNC_TRUSTED_PROXIES` is set.
+
+## Away from home with Tailscale
+
+[Tailscale](https://tailscale.com) gives the server a private HTTPS address such as
+`https://librisync.tail1234.ts.net` that your phone can reach from anywhere, without
+opening a port on your router or putting the server on the internet. Run the official
+`tailscale/tailscale` container next to LibriSync and LibriSync does the rest: it finds
+Tailscale through its socket and **always pairs phones over the Tailscale address**, with
+nothing to configure. A beginner's walk-through is in
+[GETTING_STARTED.md](GETTING_STARTED.md#8-use-it-away-from-home-with-tailscale).
+
+1. In the [Tailscale admin console](https://login.tailscale.com/admin/dns), turn on
+   **MagicDNS** and **HTTPS Certificates**.
+2. Use [`docker-compose.tailscale.yml`](docker-compose.tailscale.yml) as your
+   `docker-compose.yml`, with [`tailscale/serve.json`](tailscale/serve.json) next to it
+   (it serves HTTPS on 443 and proxies to `http://librisync:8383`).
+3. `docker compose up -d`, then open the login link in `docker compose logs tailscale` (or
+   set `TS_AUTHKEY`).
+4. **System → Status** shows *Phones pair over Tailscale* and the address; **Settings →
+   Devices → Pair a phone** puts it into the QR code. The phone needs the Tailscale app,
+   signed in to the same tailnet.
+
+How it fits together:
+
+- **Detection.** The Tailscale container shares tailscaled's socket with LibriSync
+  (read-only mount, `LIBRISYNC_TAILSCALE_SOCKET`). Every 60 seconds (10 while it isn't
+  ready yet) LibriSync reads tailscaled's status and serve settings through it. It only
+  reads: Tailscale doesn't let a non-root user change anything over the socket. The
+  address is used only when Tailscale is connected, HTTPS certificates are on and
+  Tailscale Serve terminates HTTPS on port 443 for this machine's name (a plain-http serve
+  isn't used). Anything missing shows up as a
+  **health** warning saying what to do.
+- **Trusted proxy.** `tailscale serve` connects to LibriSync from the Tailscale container's
+  address and sets `X-Forwarded-For` (the phone's tailnet address), `X-Forwarded-Host`
+  and, for HTTPS serves, `X-Forwarded-Proto: https`. The example pins the compose network
+  and that address (`172.16.83.10`) so `LIBRISYNC_TRUSTED_PROXIES` can name it: then
+  sign-in limits apply per phone and the session cookie is marked `Secure`. Trust only
+  that address, not the whole network: requests to the published port can arrive from the
+  network's gateway.
+- **URL base.** With `LIBRISYNC_URL_BASE=/librisync` keep the serve handler at `/`; the
+  path passes through unchanged and phones pair with `https://<name>.ts.net/librisync`.
+- **Alongside nginx or another public address.** Both work at once. Pairing prefers
+  Tailscale over the External URL setting (only `LIBRISYNC_APPLICATION_URL` beats it), so
+  new phones pair over the tailnet; notification links keep the External URL, because
+  whoever follows them may not be on the tailnet. A phone keeps the address it paired
+  with: to move one, pair it again. To pair over the public address instead, set
+  `LIBRISYNC_APPLICATION_URL`.
 
 ## A separate demo / review instance
 

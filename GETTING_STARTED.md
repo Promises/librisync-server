@@ -146,9 +146,89 @@ In the LibriSync app on your phone:
 2. In the app: **Settings → Connect to LibriSync Server → Scan QR code**.
 
 Your phone can now browse the server's library, ask the server to fetch a book, and
-download finished books onto the phone. This works on your home Wi-Fi. Reaching it from
-outside your home needs a VPN or a reverse proxy with HTTPS; see "Behind nginx" in
-[README.md](README.md).
+download finished books onto the phone. This works on your home Wi-Fi. To reach it from
+outside your home too, set up Tailscale (next step).
+
+## 8. Use it away from home with Tailscale
+
+Tailscale is a free private network ("tailnet") between your own devices. With it, your
+phone reaches the server from anywhere — the office, a train, abroad — over an encrypted
+connection, and you don't open anything on your router or put the server on the internet.
+It takes about ten minutes. (The alternative is a reverse proxy with your own domain; see
+"Behind nginx" in [README.md](README.md). That's more work.)
+
+**1. Create a Tailscale account.** Go to <https://login.tailscale.com/start> and sign up
+(Google, Microsoft, Apple or GitHub login). The free plan is enough.
+
+**2. Switch on two things in the admin console.** Open <https://login.tailscale.com/admin/dns>:
+
+- **MagicDNS:** click *Enable MagicDNS* (it may already be on).
+- **HTTPS Certificates:** further down, click *Enable HTTPS*.
+
+Note the **tailnet name** on that page (something like `tail1234.ts.net`); your server
+will be `https://librisync.tail1234.ts.net`.
+
+**3. Get the two Tailscale files.** In your `librisync` folder:
+
+- Make a folder called `tailscale`, and in it a text file called **`serve.json`** with
+  exactly this (it's [`tailscale/serve.json`](tailscale/serve.json) in this repository):
+
+  ```json
+  {
+    "TCP": {
+      "443": { "HTTPS": true }
+    },
+    "Web": {
+      "${TS_CERT_DOMAIN}:443": {
+        "Handlers": {
+          "/": { "Proxy": "http://librisync:8383" }
+        }
+      }
+    }
+  }
+  ```
+
+  Leave `${TS_CERT_DOMAIN}` as it is: Tailscale fills in the address itself.
+- Replace your `docker-compose.yml` with the contents of
+  [`docker-compose.tailscale.yml`](docker-compose.tailscale.yml), and make the same three
+  changes as in step 3 (audiobooks folder, time zone, `PUID`/`PGID`). Leave the
+  `tailscale` part and the `172.16.83.x` addresses as they are.
+
+**4. Start it again:**
+
+```
+docker compose up -d
+```
+
+**5. Sign the server in to Tailscale.** Run
+
+```
+docker compose logs tailscale
+```
+
+and look for a line `To authenticate, visit:` followed by a `https://login.tailscale.com/a/…`
+link. Open that link in your browser and sign in with your Tailscale account. The server
+now appears as **librisync** under *Machines* in the admin console.
+
+**6. Check it in LibriSync.** In the web page, open **System → Status**. Next to
+*Tailscale* it should say **Phones pair over Tailscale** with the `https://librisync.….ts.net`
+address. If it says something else, the message under it (and under *Health*) tells you
+what is missing. It can take up to a minute to update.
+
+**7. Put Tailscale on your phone.** Install the **Tailscale** app (Play Store / App Store),
+sign in with the **same account**, and switch it on.
+
+**8. Pair the phone** as in step 7 above: **Settings → Devices → Pair a phone**, then scan
+the QR code in the LibriSync app. The panel now says "Phones pair over Tailscale": the QR
+code carries the Tailscale address by itself, whichever address your browser is on. A phone
+you paired before setting up Tailscale keeps its old home address: remove it under
+Settings → Devices and pair it again.
+
+That's it. Whenever the Tailscale app on the phone is on, LibriSync works wherever you are.
+
+**Optional: no login link.** Instead of step 5 you can create an *auth key* in the admin
+console (Settings → Keys), and put it in `docker-compose.yml` on the
+`# - TS_AUTHKEY=tskey-auth-...` line (remove the `#`).
 
 ## Everyday use
 
@@ -190,6 +270,21 @@ carry over untouched. What changed in each version is in the
   `docker compose up -d`.
 - **The web page asks for a setup code again after a restart:** a new code is printed at
   every start until you've created your login. Read it from the log again.
+- **The phone can't connect over Tailscale:** is the Tailscale app on the phone switched
+  on, and signed in to the same account as the server? Open
+  `https://librisync.<your tailnet>.ts.net/ping` in the phone's browser: it should show
+  `{"status":"OK"}`. The very first visit can take a few seconds while Tailscale gets the
+  certificate.
+- **System → Status says Tailscale "Needs sign-in":** open the login link from
+  `docker compose logs tailscale` (step 8.5). An old link may have expired: run
+  `docker compose restart tailscale` and use the new one.
+- **"HTTPS certificates are off" or "MagicDNS is off":** switch them on in the admin console
+  (step 8.2). LibriSync notices within a minute.
+- **"Tailscale Serve isn't serving HTTPS":** `tailscale/serve.json` is missing or has a
+  typo. Check it against step 8.3, then `docker compose restart tailscale`.
+- **"Pool overlaps with other one" when starting:** another Docker network already uses
+  `172.16.83.0/24`. In `docker-compose.yml` change all three `172.16.83.` addresses to
+  another free range, e.g. `172.16.84.`.
 - **Audible says "throttled":** Audible is limiting your account, usually after many
   downloads in a short time. The server pauses Audible for a day by itself. Don't retry
   by hand; it only makes the block last longer.

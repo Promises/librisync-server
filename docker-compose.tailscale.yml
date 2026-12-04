@@ -1,0 +1,75 @@
+# LibriSync with Tailscale: reach the server, and pair phones, from anywhere — without
+# opening a port on your router. See GETTING_STARTED.md "Use it away from home with
+# Tailscale" for the whole walk-through, and README "Away from home with Tailscale".
+#
+# Next to this file you need tailscale/serve.json (from this repository). It tells
+# Tailscale to serve https://<name>.<tailnet>.ts.net and pass everything on to LibriSync.
+#
+# Before the first start, in the Tailscale admin console (https://login.tailscale.com/admin/dns)
+# turn on MagicDNS and HTTPS Certificates. Then `docker compose up -d`, and open the login
+# link that `docker compose logs tailscale` prints.
+#
+# LibriSync finds Tailscale through the shared socket and puts its HTTPS address into
+# the pairing QR code by itself. System → Status in the web UI shows what it found.
+services:
+  librisync:
+    image: ghcr.io/promises/librisync-server:latest
+    container_name: librisync
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Etc/UTC
+      # Tailscale's proxy below: trust its X-Forwarded-* headers (HTTPS, the phone's
+      # tailnet address). Only its own address, not the whole network: requests to the
+      # published port can arrive from the network's gateway, and those must not be
+      # able to claim to be HTTPS or someone else.
+      - LIBRISYNC_TRUSTED_PROXIES=172.16.83.10
+    volumes:
+      - ./config:/config
+      - /path/to/audiobooks:/audiobooks
+      # tailscaled's socket, read-only: how LibriSync learns the Tailscale address.
+      - tailscale-socket:/var/run/tailscale:ro
+    ports:
+      # The web UI at home, as without Tailscale. Remove to reach it only over Tailscale.
+      - "8383:8383"
+    networks:
+      - librisync
+    restart: unless-stopped
+
+  tailscale:
+    image: tailscale/tailscale:v1.104.7
+    container_name: librisync-tailscale
+    environment:
+      # The machine name in your tailnet: the address becomes https://librisync.<tailnet>.ts.net.
+      # (Set here, not with `hostname:`, which would make "librisync" resolve to this
+      # container itself instead of the LibriSync one.)
+      - TS_HOSTNAME=librisync
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_SOCKET=/var/run/tailscale/tailscaled.sock
+      - TS_SERVE_CONFIG=/config/serve.json
+      # No VPN device needed: Tailscale runs entirely inside this container.
+      - TS_USERSPACE=true
+      # Optional: sign in without the login link, with an auth key from the admin console
+      # (Settings → Keys). Without one, open the link in `docker compose logs tailscale`.
+      # - TS_AUTHKEY=tskey-auth-...
+    volumes:
+      - ./tailscale/state:/var/lib/tailscale
+      - ./tailscale:/config:ro
+      - tailscale-socket:/var/run/tailscale
+    networks:
+      librisync:
+        ipv4_address: 172.16.83.10
+    restart: unless-stopped
+
+volumes:
+  tailscale-socket:
+
+networks:
+  librisync:
+    ipam:
+      config:
+        # Pinned so LIBRISYNC_TRUSTED_PROXIES can name Tailscale's address. 172.16.x is
+        # outside the ranges Docker hands out by itself (172.17–172.31, 192.168), so it
+        # shouldn't clash with your other stacks. If Docker still says "Pool overlaps",
+        # pick another free /24 and change all three 172.16.83.x addresses.
+        - subnet: 172.16.83.0/24
