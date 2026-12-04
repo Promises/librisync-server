@@ -1,0 +1,78 @@
+{
+	"Version": "1.104.7-tcbc74fe48",
+	"TUN": false,
+	"BackendState": "Running",
+	"AuthURL": "",
+	"TailscaleIPs": [
+		"100.101.102.103",
+		"fd7a:115c:a1e0::1234:5678"
+	],
+	"Self": {
+		"ID": "nAbCdEf1CNTRL",
+		"NodeID": 1234567890123456,
+		"PublicKey": "nodekey:0000000000000000000000000000000000000000000000000000000000000001",
+		"HostName": "librisync",
+		"DNSName": "librisync.tail1234.ts.net.",
+		"OS": "linux",
+		"UserID": 1234567890,
+		"TailscaleIPs": [
+			"100.101.102.103",
+			"fd7a:115c:a1e0::1234:5678"
+		],
+		"AllowedIPs": [
+			"100.101.102.103/32",
+			"fd7a:115c:a1e0::1234:5678/128"
+		],
+		"Addrs": [
+			"203.0.113.10:41641",
+			"172.16.83.10:41641"
+		],
+		"CurAddr": "",
+		"Relay": "ams",
+		"PeerRelay": "",
+		"RxBytes": 0,
+		"TxBytes": 0,
+		"Created": "2026-11-20T10:00:00.000000000Z",
+		"LastWrite": "0001-01-01T00:00:00Z",
+		"LastSeen": "0001-01-01T00:00:00Z",
+		"LastHandshake": "0001-01-01T00:00:00Z",
+		"Online": true,
+		"ExitNode": false,
+		"ExitNodeOption": false,
+		"Active": false,
+		"PeerAPIURL": [
+			"http://100.101.102.103:56789",
+			"http://[fd7a:115c:a1e0::1234:5678]:56789"
+		],
+		"Capabilities": [
+			"HTTPS",
+			"https://tailscale.com/cap/file-sharing"
+		],
+		"InNetworkMap": true,
+		"InMagicSock": false,
+		"InEngine": false,
+		"KeyExpiry": "2027-05-19T10:00:00Z"
+	},
+	"Health": [],
+	"MagicDNSSuffix": "tail1234.ts.net",
+	"CurrentTailnet": {
+		"Name": "someone@example.com",
+		"StableID": "T1234CNTRL",
+		"MagicDNSSuffix": "tail1234.ts.net",
+		"MagicDNSEnabled": true
+	},
+	"CertDomains": [
+		"librisync.tail1234.ts.net"
+	],
+	"ExtraRecords": null,
+	"Peer": null,
+	"User": {
+		"1234567890": {
+			"ID": 1234567890,
+			"LoginName": "someone@example.com",
+			"DisplayName": "Someone",
+			"ProfilePicURL": ""
+		}
+	},
+	"ClientVersion": null
+}

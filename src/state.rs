@@ -18,6 +18,7 @@ use crate::queue::Runtime;
 use crate::scheduler::Tasks;
 use crate::settings::{self, Settings};
 use crate::sync;
+use crate::tailscale::TailscaleStatus;
 
 pub type AppState = Arc<App>;
 
@@ -51,7 +52,21 @@ pub struct App {
     settings: RwLock<Settings>,
     api_key: RwLock<String>,
     tools: RwLock<Option<Result<String, String>>>,
+    /// The last Tailscale detection ([`crate::tailscale::run`] keeps it fresh).
+    tailscale: RwLock<TailscaleStatus>,
     me: Weak<App>,
+}
+
+/// Where the pairing address comes from (`PairingCode.urlSource`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PairingSource {
+    /// `LIBRISYNC_APPLICATION_URL`.
+    Environment,
+    /// The detected Tailscale HTTPS address.
+    Tailscale,
+    /// Settings → General → External URL.
+    Setting,
 }
 
 pub struct Deps {
@@ -105,6 +120,7 @@ impl App {
             settings: RwLock::new(settings),
             api_key: RwLock::new(api_key),
             tools: RwLock::new(None),
+            tailscale: RwLock::new(TailscaleStatus::default()),
             me: me.clone(),
             cfg,
         }))
@@ -133,10 +149,39 @@ impl App {
         self.settings.read().map(|s| s.clone()).unwrap_or_default()
     }
 
-    /// The address phones and links use to reach this server, when known:
-    /// `LIBRISYNC_APPLICATION_URL`, else Settings -> General -> External URL.
+    /// The address links (webhook `applicationUrl`) use to reach this server, when known:
+    /// `LIBRISYNC_APPLICATION_URL`, else Settings -> General -> External URL. Never the
+    /// Tailscale address: whoever follows a notification's link may not be on the tailnet.
     pub fn external_url(&self) -> Option<String> {
         self.cfg.application_url.clone().or_else(|| self.stored_settings().general.external_url)
+    }
+
+    /// The address phones pair with, when known, and where it comes from:
+    /// `LIBRISYNC_APPLICATION_URL`, else the detected Tailscale HTTPS address, else
+    /// Settings -> General -> External URL. A phone on the tailnet reaches the server from
+    /// anywhere, so Tailscale beats a hand-set (often LAN or public) URL; the environment
+    /// variable stays the explicit override.
+    pub fn pairing_url(&self) -> Option<(String, PairingSource)> {
+        if let Some(url) = &self.cfg.application_url {
+            return Some((url.clone(), PairingSource::Environment));
+        }
+        if let Some(url) = self.tailscale().url {
+            return Some((url, PairingSource::Tailscale));
+        }
+        self.stored_settings().general.external_url.map(|url| (url, PairingSource::Setting))
+    }
+
+    /// The last Tailscale detection.
+    pub fn tailscale(&self) -> TailscaleStatus {
+        self.tailscale.read().map(|t| t.clone()).unwrap_or_default()
+    }
+
+    /// Store a Tailscale detection; returns the previous one.
+    pub fn set_tailscale(&self, status: TailscaleStatus) -> TailscaleStatus {
+        match self.tailscale.write() {
+            Ok(mut t) => std::mem::replace(&mut *t, status),
+            Err(_) => TailscaleStatus::default(),
+        }
     }
 
     /// The first-run setup code, while setup is pending.

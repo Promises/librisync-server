@@ -142,12 +142,13 @@ pub struct DevicePlanView {
     book: BookView,
 }
 
-/// The address the caller reached us on, URL base included: the external URL when set
-/// (`LIBRISYNC_APPLICATION_URL`, else Settings → General), else a trusted proxy's
-/// `X-Forwarded-Proto` / `X-Forwarded-Host`, else the request's own `Host` over http.
-/// For the pairing QR only; device plans are server-relative ([`device_plan`]).
+/// The address phones should pair with, URL base included: [`AppState::pairing_url`]
+/// when known (`LIBRISYNC_APPLICATION_URL`, the Tailscale HTTPS address, Settings →
+/// General), else a trusted proxy's `X-Forwarded-Proto` / `X-Forwarded-Host`, else the
+/// request's own `Host` over http. For the pairing QR only; device plans are
+/// server-relative ([`device_plan`]).
 pub(super) fn public_base(app: &AppState, client: &Client, headers: &HeaderMap, uri: &Uri) -> ApiResult<String> {
-    if let Some(url) = app.external_url() {
+    if let Some((url, _)) = app.pairing_url() {
         return Ok(url);
     }
     let proto = client.forwarded_proto.as_deref().unwrap_or("http");

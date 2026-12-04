@@ -33,6 +33,9 @@ pub struct Config {
     /// getting books onto the server. For a demo / review instance. See
     /// [`crate::auth::lockdown_may`].
     pub lockdown: bool,
+    /// `LIBRISYNC_TAILSCALE_SOCKET` (default [`crate::tailscale::DEFAULT_SOCKET`]): where
+    /// to look for a Tailscale container's tailscaled. No file there: no Tailscale.
+    pub tailscale_socket: PathBuf,
     /// Problems with the environment that didn't stop start-up, for the log once it is up.
     pub startup_warnings: Vec<String>,
 }
@@ -86,6 +89,7 @@ impl Config {
                 Some("true" | "1" | "yes" | "on") => true,
                 Some(other) => anyhow::bail!("LIBRISYNC_LOCKDOWN must be true or false, not {other:?}"),
             },
+            tailscale_socket: crate::tailscale::socket_from_env(var("LIBRISYNC_TAILSCALE_SOCKET")),
             startup_warnings: url_warning.into_iter().collect(),
         })
     }

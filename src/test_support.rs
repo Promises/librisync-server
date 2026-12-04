@@ -113,6 +113,7 @@ async fn test_app_full(
         trusted_proxies: Default::default(),
         librivox_seed: None,
         lockdown: false,
+        tailscale_socket: dir.path().join("no-tailscaled.sock"),
         startup_warnings: Vec::new(),
     };
     adjust(&mut cfg);
