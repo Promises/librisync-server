@@ -1,0 +1,52 @@
+LibriSync Server - self-hosted sync and download service for purchased audiobooks
+Copyright (C) 2025-2026 Henning Berge
+Repository: https://github.com/Promises/librisync-server
+Project URL: https://henning.tech/librisync
+
+================================================================================
+
+PART OF THE LIBRISYNC PROJECT
+
+LibriSync Server is part of the LibriSync project. It is built on the LibriSync
+Rust core (rust-core), which lives in the LibriSync app repository and is used
+here as a git dependency (see Cargo.toml):
+
+  https://github.com/Promises/LibriSync/tree/main/native/rust-core
+
+The core is a Rust port of Libation, an Audible audiobook manager and DRM
+removal tool. It is a derivative work that keeps the architecture, data models
+and business logic of the original C# codebase.
+
+Original Work: Libation
+Copyright: Libation contributors
+License: GNU General Public License v3.0
+Repository: https://github.com/rmcrackan/Libation
+
+Each core module carries comments referencing the corresponding Libation C#
+source files. This repository holds the server itself (HTTP API, scheduler,
+download queue, notifications and web UI), which was developed in the LibriSync
+repository under server/ until it moved here with its history.
+
+================================================================================
+
+LICENSE
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along with
+this program (see LICENSE). If not, see <https://www.gnu.org/licenses/>.
+
+================================================================================
+
+THIRD-PARTY DEPENDENCIES
+
+This project uses various open-source libraries. See Cargo.toml and
+web/package.json for complete dependency lists with their respective licenses.
+The Docker image also contains Debian packages, including FFmpeg.
