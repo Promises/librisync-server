@@ -1,32 +1,39 @@
 # syntax=docker/dockerfile:1.7
 #
-# LibriSync Server image. Build from the REPOSITORY ROOT (the server depends on
-# native/rust-core by path):
+# LibriSync Server image. Build from the repository root:
 #
-#   docker build -f server/Dockerfile -t librisync-server .
+#   docker build -t librisync-server .
 #
-# No image is published; build it on (or for) the machine that runs it. Avoid
-# cross-building another architecture under QEMU — compiling Rust that way is slow and
-# has segfaulted rustc for this project before.
+# Published images (linux/amd64 and linux/arm64) are at ghcr.io/promises/librisync-server;
+# see README "Releases". The Rust core is a git dependency (Cargo.toml), fetched by cargo
+# during the build, so the build needs network access.
+#
+# Build for the architecture you run on. Avoid cross-building another architecture under
+# QEMU: compiling Rust that way is slow and has segfaulted rustc for this project before.
+# CI builds each architecture natively on its own runner.
 
 # ---- web UI (architecture-independent output) --------------------------------------
 FROM --platform=$BUILDPLATFORM node:22-slim AS web
-WORKDIR /src/server/web
-COPY server/web/package.json server/web/package-lock.json ./
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
 RUN npm ci
-COPY server/web/ ./
+COPY web/ ./
 RUN npm run build
 
 # ---- server binary ---------------------------------------------------------------
 FROM rust:1-slim-trixie AS build
+ARG TARGETPLATFORM
 WORKDIR /src
-COPY native/rust-core/ native/rust-core/
-COPY server/ server/
-COPY --from=web /src/server/web/dist server/web/dist
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/server/target \
-    cd server \
- && cargo build --release --locked \
+COPY Cargo.toml Cargo.lock ./
+COPY migrations/ migrations/
+COPY src/ src/
+COPY --from=web /src/web/dist web/dist
+# Cargo's registry and git checkouts (the core) are shared between builds; the target
+# directory is kept per platform so a multi-platform build never mixes artifacts.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/src/target,id=librisync-target-${TARGETPLATFORM} \
+    cargo build --release --locked \
  && cp target/release/librisync-server /usr/local/bin/librisync-server
 
 # ---- runtime ---------------------------------------------------------------------
@@ -41,7 +48,7 @@ RUN apt-get update \
  && mkdir -p /config /audiobooks
 
 COPY --from=build /usr/local/bin/librisync-server /usr/local/bin/librisync-server
-COPY server/docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 
 ENV LIBRISYNC_CONFIG_DIR=/config \
     LIBRISYNC_LIBRARY_DIR=/audiobooks \
@@ -61,5 +68,5 @@ CMD ["librisync-server"]
 
 LABEL org.opencontainers.image.title="LibriSync Server" \
       org.opencontainers.image.description="Self-hosted sync and download service for purchased audiobooks (Audible, Libro.fm, Chirp)" \
-      org.opencontainers.image.source="https://github.com/Promises/LibriSync" \
-      org.opencontainers.image.licenses="GPL-3.0"
+      org.opencontainers.image.source="https://github.com/Promises/librisync-server" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later"

@@ -1,0 +1,11 @@
+# Build context is the repository root. Only what the image build reads is sent.
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!migrations/
+!web/
+!docker/
+web/node_modules/
+web/dist/
+**/.DS_Store
