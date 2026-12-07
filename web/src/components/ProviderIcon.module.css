@@ -45,6 +45,11 @@
   color: var(--color-special-fg);
 }
 
+.audiobooksdotcom {
+  background: var(--color-info-bg);
+  color: var(--color-info-fg);
+}
+
 .librivox {
   background: var(--color-success-bg);
   color: var(--color-success-fg);

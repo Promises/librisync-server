@@ -321,7 +321,7 @@ export function CredentialsFlow({ provider, onAdded, defaultEmail }: FlowProps &
   const [password, setPassword] = useState('');
   const submit = useMutation({
     mutationFn: () =>
-      loginApi.credentials({ provider: provider.id as 'librofm' | 'chirp', email: email.trim(), password }),
+      loginApi.credentials({ provider: provider.id as 'librofm' | 'chirp' | 'audiobooksdotcom', email: email.trim(), password }),
     meta: { silent: true },
     onSuccess: onAdded,
   });

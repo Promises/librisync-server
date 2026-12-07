@@ -60,6 +60,13 @@ pub async fn providers() -> Json<Vec<ProviderInfo>> {
             formats: vec!["m4b", "mp3"],
         },
         ProviderInfo {
+            id: "audiobooksdotcom",
+            name: "Audiobooks.com",
+            login_methods: vec!["credentials"],
+            locales: Vec::new(),
+            formats: vec!["mp3"],
+        },
+        ProviderInfo {
             id: "librivox",
             name: "LibriVox",
             login_methods: vec!["none"],
@@ -257,7 +264,8 @@ pub async fn credentials(State(app): State<AppState>, JsonBody(b): JsonBody<Cred
     let provider = match b.provider.as_str() {
         "librofm" => ProviderId::Librofm,
         "chirp" => ProviderId::Chirp,
-        _ => return Err(ApiError::invalid_field("provider", "must be librofm or chirp")),
+        "audiobooksdotcom" => ProviderId::Audiobooksdotcom,
+        _ => return Err(ApiError::invalid_field("provider", "must be librofm, chirp, or audiobooksdotcom")),
     };
     let email = b.email.trim().to_string();
     if email.is_empty() {
