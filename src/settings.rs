@@ -75,6 +75,15 @@ pub struct Media {
     pub no_series_folder_template: String,
     pub format: Format,
     pub write_sidecars: bool,
+    /// Let the "Update tags" task rewrite the tags (and `metadata.opf`) of books already
+    /// downloaded, when the tag format changes. New downloads are tagged either way.
+    /// Settings saved before this existed read as on.
+    #[serde(default = "enabled_by_default")]
+    pub update_existing_tags: bool,
+}
+
+fn enabled_by_default() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,6 +150,7 @@ impl Default for Settings {
                 no_series_folder_template: template::DEFAULT_TEMPLATE.into(),
                 format: Format::M4b,
                 write_sidecars: true,
+                update_existing_tags: true,
             },
             sync: SyncSettings { interval_hours: 24, auto_download_new: true },
             backfill: Backfill {

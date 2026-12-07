@@ -59,7 +59,7 @@ export type HealthItem = {
   message: string;
 };
 
-export type TaskName = 'sync' | 'backfill' | 'clientProfiles' | 'housekeeping';
+export type TaskName = 'sync' | 'backfill' | 'clientProfiles' | 'housekeeping' | 'retag';
 
 export type ScheduledTask = {
   name: TaskName;
@@ -381,6 +381,7 @@ export type Settings = {
     noSeriesFolderTemplate: string;
     format: OutputFormat;
     writeSidecars: boolean;
+    updateExistingTags: boolean;
   };
   sync: {
     /** 1..168 */

@@ -3,6 +3,32 @@
 Each release is a git tag `vX.Y.Z`. Its section here becomes the GitHub release notes,
 and the image is published as `ghcr.io/promises/librisync-server:X.Y.Z`.
 
+## v0.3.0
+
+- **Audiobooks.com.** Add an Audiobooks.com account with its email and password (Google,
+  Apple and Amazon sign-in accounts have no password and can't be added). LibriSync keeps
+  a session token, not the password. Books are synced daily and download as one file with
+  the store's chapters, as M4B or MP3 per chapter. First contributed by
+  [@wtanksleyjr](https://github.com/wtanksleyjr).
+- **Every book says where it came from.** Downloaded files now carry the store and the
+  book's ids: the real ASIN or ISBN (which Audiobookshelf reads) and LibriSync's own
+  `LIBRISYNC_SOURCE` / `LIBRISYNC_ID` tags. `metadata.opf` names the store as an
+  Audiobookshelf tag (e.g. "Audiobooks.com") and uses the real ISBN as the book's
+  identifier. Answers #4.
+- **Real genres.** Audible books get their categories (e.g. "Science Fiction & Fantasy",
+  "Science Fiction") instead of the fixed "Audiobook", which Audiobookshelf listed as a
+  genre on every book.
+- **Books downloaded earlier are updated too.** A new task, *Update tags* (System → Tasks),
+  runs after start-up and daily and adds the tags to existing downloads. Only the tags
+  and `metadata.opf` change: an M4B's metadata is rewritten in place without touching the
+  audio, an MP3 is stream-copied, never re-encoded. Expect Audiobookshelf to rescan
+  changed books once. Turn it off under **Settings → Media → Update tags of books already
+  downloaded** to leave existing files as they are.
+- **Upgrading:** back up `/config` first, as always. The first start after upgrading runs
+  the tag update over the whole library; large libraries with many MP3 books take a while
+  (each MP3 is copied once).
+- Health messages about an expired sign-in now name the store.
+
 ## v0.2.0
 
 - **Tailscale support.** Run the official `tailscale/tailscale` container next to LibriSync

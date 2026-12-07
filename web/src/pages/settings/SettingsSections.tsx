@@ -163,6 +163,12 @@ export function MediaSection({ draft, set, errors }: SectionProps) {
           checked={m.writeSidecars}
           onChange={(v) => set('media', 'writeSidecars', v)}
         />
+        <Switch
+          label="Update tags of books already downloaded"
+          description="When LibriSync's tag format changes, add the store and ids to books downloaded earlier. Only the tags and metadata.opf change, never the audio, but Audiobookshelf rescans and backup tools may copy the changed files again. New downloads are always tagged."
+          checked={m.updateExistingTags}
+          onChange={(v) => set('media', 'updateExistingTags', v)}
+        />
       </div>
     </Card>
   );

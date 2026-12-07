@@ -84,6 +84,22 @@ Libro.fm, Chirp and Audiobooks.com have no such limit; their downloads are limit
 concurrency setting. LibriVox downloads come from archive.org, a volunteer-run service, so
 they run **one at a time** whatever the concurrency setting says.
 
+## Tags in downloaded books
+
+Every book carries which store it came from and its ids, so Audiobookshelf and the
+LibriSync app can recognise it from its files: the real ASIN or ISBN (read by
+Audiobookshelf), the store as an Audiobookshelf tag in `metadata.opf` (e.g.
+"Audiobooks.com"), and LibriSync's own `LIBRISYNC_SOURCE` / `LIBRISYNC_ID` keys. Real
+genres come from the store's categories where it has them.
+
+Books downloaded before this are updated by the **Update tags** task (System → Tasks;
+runs after start-up and daily). Only the tags change: an M4B's metadata is rewritten
+in place without touching the audio, an MP3 is stream-copied, never re-encoded. A
+book already up to date is only read.
+Turn this off under **Settings → Media → Update tags of books already downloaded** if
+you'd rather your existing files weren't changed (Audiobookshelf rescans changed files,
+and backup tools may copy them again); new downloads are tagged either way.
+
 ## Configuration
 
 | Env | Default | |

@@ -26,6 +26,7 @@ mod net;
 mod notify;
 mod pacing;
 mod queue;
+mod retag;
 mod scheduler;
 mod settings;
 mod state;
