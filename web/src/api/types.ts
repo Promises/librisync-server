@@ -59,7 +59,7 @@ export type HealthItem = {
   message: string;
 };
 
-export type TaskName = 'sync' | 'backfill' | 'clientProfiles' | 'housekeeping';
+export type TaskName = 'sync' | 'backfill' | 'clientProfiles' | 'housekeeping' | 'retag';
 
 export type ScheduledTask = {
   name: TaskName;

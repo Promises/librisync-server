@@ -82,7 +82,7 @@ type HealthItem = { source: string; type: 'ok' | 'notice' | 'warning' | 'error';
 // source: 'ffmpeg' | 'libraryDir' | 'disk' | 'downloads' (the queue is paused: "Downloads paused: …")
 //         | 'account:<id>' | 'notifications' | 'database' | 'tailscale'
 type ScheduledTask = {
-  name: 'sync' | 'backfill' | 'clientProfiles' | 'housekeeping';
+  name: 'sync' | 'backfill' | 'clientProfiles' | 'housekeeping' | 'retag';
   displayName: string; intervalMinutes: number;
   lastRun: string | null; nextRun: string | null; running: boolean;
 };

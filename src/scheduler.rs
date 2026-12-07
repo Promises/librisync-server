@@ -1,5 +1,5 @@
-//! Scheduled tasks (System → Tasks): library sync, back-fill, client-profile refresh
-//! and housekeeping. Each runs on its own timer and can be run on demand.
+//! Scheduled tasks (System → Tasks): library sync, back-fill, client-profile refresh,
+//! housekeeping and updating downloaded books' tags. Each runs on its own timer and can be run on demand.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -31,10 +31,12 @@ pub enum TaskName {
     Backfill,
     ClientProfiles,
     Housekeeping,
+    Retag,
 }
 
 impl TaskName {
-    pub const ALL: [TaskName; 4] = [TaskName::Sync, TaskName::Backfill, TaskName::ClientProfiles, TaskName::Housekeeping];
+    pub const ALL: [TaskName; 5] =
+        [TaskName::Sync, TaskName::Backfill, TaskName::ClientProfiles, TaskName::Housekeeping, TaskName::Retag];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -42,6 +44,7 @@ impl TaskName {
             TaskName::Backfill => "backfill",
             TaskName::ClientProfiles => "clientProfiles",
             TaskName::Housekeeping => "housekeeping",
+            TaskName::Retag => "retag",
         }
     }
 
@@ -55,6 +58,7 @@ impl TaskName {
             TaskName::Backfill => "Back-fill",
             TaskName::ClientProfiles => "Refresh client profiles",
             TaskName::Housekeeping => "Housekeeping",
+            TaskName::Retag => "Update tags",
         }
     }
 
@@ -65,6 +69,7 @@ impl TaskName {
             TaskName::Backfill => Duration::minutes(15),
             TaskName::ClientProfiles => Duration::hours(24),
             TaskName::Housekeeping => Duration::hours(24),
+            TaskName::Retag => Duration::hours(24),
         }
     }
 }
@@ -226,6 +231,7 @@ async fn run(app: &AppState, t: TaskName, manual: bool) {
                 .map_err(|e| anyhow::anyhow!("client profile refresh failed: {e}"))
         }
         TaskName::Housekeeping => housekeeping(app).await,
+        TaskName::Retag => crate::retag::run_once(app).await,
     };
     if let Err(e) = result {
         tracing::warn!("Task {} failed: {e:#}", t.as_str());

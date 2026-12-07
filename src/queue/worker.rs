@@ -539,7 +539,7 @@ pub async fn finish(app: &AppState, row: &QueueRow, outcome: Outcome, user_cance
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(book_id) DO UPDATE SET account_id = excluded.account_id, provider = excluded.provider,
                    output_path = excluded.output_path, format = excluded.format, total_bytes = excluded.total_bytes,
-                   audio_files = excluded.audio_files, downloaded_at = excluded.downloaded_at",
+                   audio_files = excluded.audio_files, downloaded_at = excluded.downloaded_at, tags_version = 0",
             )
             .bind(&row.book_id)
             .bind(&row.account_id)
