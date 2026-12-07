@@ -15,49 +15,84 @@ use crate::files;
 use crate::state::App;
 
 /// One pass over every download whose files haven't been checked against the current
-/// tag format. A book whose folder is gone, or whose files couldn't all be updated, keeps
-/// its old version and is tried again on the next run.
+/// tag format. A book with a download in the queue is left for the next run (the download
+/// writes its folder), as is a book whose folder is gone or whose files couldn't all be
+/// updated: it keeps its old version and is tried again. One book's error doesn't stop
+/// the others.
 pub async fn run_once(app: &App) -> anyhow::Result<()> {
     if !app.settings().media.update_existing_tags {
         tracing::debug!("Update tags: turned off in Settings → Media");
         return Ok(());
     }
     let version = TAG_FORMAT_VERSION as i64;
-    let due: Vec<String> =
-        sqlx::query_scalar("SELECT book_id FROM downloads WHERE tags_version < ? ORDER BY downloaded_at")
-            .bind(version)
-            .fetch_all(&app.db)
-            .await?;
+    let due: Vec<(String, String)> = sqlx::query_as(
+        "SELECT book_id, downloaded_at FROM downloads WHERE tags_version < ? ORDER BY downloaded_at",
+    )
+    .bind(version)
+    .fetch_all(&app.db)
+    .await?;
     if due.is_empty() {
         return Ok(());
     }
     let tools = MediaTools { ffmpeg: app.cfg.ffmpeg.clone(), ffprobe: app.cfg.ffprobe.clone() };
-    let write_sidecars = app.settings().media.write_sidecars;
-    let (mut books_done, mut files_updated, mut problems) = (0usize, 0usize, 0usize);
+    let (mut books_done, mut files_updated, mut left) = (0usize, 0usize, 0usize);
 
-    for book_id in &due {
-        let folder = files::book_folder(app, book_id).await.map_err(|e| anyhow::anyhow!("{}", e.message))?;
-        let Some(folder) = folder else { continue };
-        let Some((meta, _)) = books::meta(&app.db, book_id).await? else { continue };
-        let report = retag_book(&tools, &folder.dir, &meta, write_sidecars).await;
-        if report.failed.is_empty() {
-            sqlx::query("UPDATE downloads SET tags_version = ? WHERE book_id = ?")
-                .bind(version)
-                .bind(book_id)
-                .execute(&app.db)
-                .await?;
-            books_done += 1;
-            files_updated += report.updated;
-        } else {
-            problems += 1;
-            tracing::warn!("Tags of {book_id} not fully updated: {}", report.failed.join("; "));
+    for (book_id, downloaded_at) in &due {
+        // Turned off mid-run: stop between books.
+        let settings = app.settings();
+        if !settings.media.update_existing_tags {
+            break;
+        }
+        match retag_one(app, &tools, book_id, downloaded_at, version, settings.media.write_sidecars).await {
+            Ok(Some(updated)) => {
+                books_done += 1;
+                files_updated += updated;
+            }
+            Ok(None) => left += 1,
+            Err(e) => {
+                left += 1;
+                tracing::warn!("Tags of {book_id} not updated: {e:#}");
+            }
         }
     }
     tracing::info!(
-        "Update tags: {books_done} of {} book(s) checked, {files_updated} file(s) updated, {problems} left for the next run",
+        "Update tags: {books_done} of {} book(s) checked, {files_updated} file(s) updated, {left} left for the next run",
         due.len()
     );
     Ok(())
+}
+
+/// Retag one book. `Ok(Some(files updated))` when it is done, `Ok(None)` when it is left
+/// for the next run.
+async fn retag_one(
+    app: &App,
+    tools: &MediaTools,
+    book_id: &str,
+    downloaded_at: &str,
+    version: i64,
+    write_sidecars: bool,
+) -> anyhow::Result<Option<usize>> {
+    if crate::queue::slot_for_book(&app.db, book_id).await?.is_some() {
+        return Ok(None);
+    }
+    let Some(folder) = files::book_folder(app, book_id).await.map_err(|e| anyhow::anyhow!("{}", e.message))? else {
+        return Ok(None);
+    };
+    let Some((meta, _)) = books::meta(&app.db, book_id).await? else { return Ok(None) };
+    let report = retag_book(tools, &folder.dir, &meta, write_sidecars).await;
+    if !report.failed.is_empty() {
+        tracing::warn!("Tags of {book_id} not fully updated: {}", report.failed.join("; "));
+        return Ok(None);
+    }
+    // Only if the download is still the one that was checked: a download that finished
+    // meanwhile reset the version and must be checked again.
+    sqlx::query("UPDATE downloads SET tags_version = ? WHERE book_id = ? AND downloaded_at = ?")
+        .bind(version)
+        .bind(book_id)
+        .bind(downloaded_at)
+        .execute(&app.db)
+        .await?;
+    Ok(Some(report.updated))
 }
 
 #[cfg(test)]
@@ -100,6 +135,36 @@ mod tests {
 
         assert_eq!(std::fs::read(&file).unwrap(), before, "file untouched");
         assert!(!dir.path().join("library/Ann Author/The Book/metadata.opf").exists());
+    }
+
+    #[tokio::test]
+    async fn a_book_with_a_download_in_the_queue_is_left_for_the_next_run() {
+        let (app, dir) = test_app().await;
+        add_account(&app, "chirp:1", "chirp").await;
+        add_book(&app, "chirp:1", "chirp", "chirp_42", "The Book").await;
+        let file = dir.path().join("library/Ann Author/The Book/The Book.m4b");
+        if !old_book(&file) {
+            eprintln!("ffmpeg not available; skipping");
+            return;
+        }
+        let before = std::fs::read(&file).unwrap();
+        sqlx::query(
+            "INSERT INTO downloads (book_id, account_id, provider, output_path, format, downloaded_at)
+             VALUES ('chirp_42', 'chirp:1', 'chirp', 'Ann Author/The Book', 'm4b', '2026-11-30T00:00:00.000Z')",
+        )
+        .execute(&app.db)
+        .await
+        .unwrap();
+        crate::queue::enqueue(&app, "chirp_42", crate::queue::Priority::Manual, true).await.unwrap();
+
+        super::run_once(&app).await.unwrap();
+
+        assert_eq!(std::fs::read(&file).unwrap(), before, "untouched while a download is queued");
+        let version: i64 = sqlx::query_scalar("SELECT tags_version FROM downloads WHERE book_id = 'chirp_42'")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(version, 0, "left for the next run");
     }
 
     #[tokio::test]
