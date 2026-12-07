@@ -46,6 +46,7 @@ pub fn writable(dir: &Path) -> Result<(), String> {
 struct AccountHealth {
     account_id: String,
     account_name: String,
+    provider: String,
     auth_status: String,
     cooldown_until: Option<String>,
     last_sync_ok: Option<bool>,
@@ -87,7 +88,8 @@ pub async fn check(app: &AppState) -> Vec<HealthItem> {
 
     let now = time::now();
     match sqlx::query_as::<_, AccountHealth>(
-        "SELECT a.account_id, a.account_name, COALESCE(s.auth_status, 'unknown') AS auth_status,
+        "SELECT a.account_id, a.account_name, COALESCE(a.provider, 'audible') AS provider,
+                COALESCE(s.auth_status, 'unknown') AS auth_status,
                 p.cooldown_until, s.last_sync_ok, s.last_sync_message
          FROM core.Accounts a LEFT JOIN account_state s ON s.account_id = a.account_id
          LEFT JOIN licence_pacing p ON p.pacing_key = s.pacing_key
@@ -103,7 +105,7 @@ pub async fn check(app: &AppState) -> Vec<HealthItem> {
                     items.push(HealthItem::new(
                         &source,
                         "error",
-                        format!("{}: sign-in expired; sign in again", a.account_name),
+                        format!("{} ({}): sign-in expired; sign in again", a.account_name, a.provider),
                     ));
                     continue;
                 }
