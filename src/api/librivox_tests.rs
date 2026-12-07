@@ -208,7 +208,14 @@ async fn a_librivox_sync_changes_nothing_and_reports_no_failure() {
     assert_eq!(account["bookCount"], 1);
     assert_eq!(history_count(&app, "syncCompleted").await, 0, "no daily 'synced 0 items'");
     assert_eq!(history_count(&app, "syncFailed").await, 0);
-    assert!(queue::slot_for_book(&app.db, "librivox_12492").await.unwrap().is_none(), "not queued as a new purchase");
+    // The sync also starts a back-fill pass in the background, which may queue the shelf
+    // book at back-fill priority before this check runs (it did on CI). That's expected;
+    // what must never happen is the sync treating it as a new purchase.
+    let slot = queue::slot_for_book(&app.db, "librivox_12492").await.unwrap();
+    assert!(
+        slot.as_ref().is_none_or(|s| s.priority != Priority::New.as_i64()),
+        "not queued as a new purchase: {slot:?}"
+    );
 }
 
 #[tokio::test]

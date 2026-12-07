@@ -1,7 +1,7 @@
 # LibriSync Server — design
 
 A self-hosted, *arr-style daemon that keeps a local copy of every audiobook a user has
-bought on Audible, Libro.fm and Chirp. It syncs each account's library on a schedule,
+bought on Audible, Libro.fm, Chirp and Audiobooks.com. It syncs each account's library on a schedule,
 downloads new purchases promptly, back-fills the existing library slowly enough not to
 trip Audible's licence throttle, and hands finished books to Audiobookshelf. It also keeps
 a shelf of public-domain LibriVox books the user picks (see "LibriVox").
@@ -73,7 +73,7 @@ its own migrations, so the server can never break the app's schema or vice versa
   DE/US/UK "Audible username" accounts) that device code does not cover: the UI shows the
   sign-in URL, the user signs in and pastes the final `/ap/maplanding?...` URL back. The
   PKCE verifier and serial live in memory for the 15-minute session.
-- **Libro.fm / Chirp:** email + password through `Provider::login`.
+- **Libro.fm / Chirp / Audiobooks.com:** email + password through `Provider::login`.
 - **LibriVox:** no sign-in. `POST /login/librivox` creates the `librivox` account (the
   shelf); see "LibriVox".
 - **No import from the app.** The app has no account export, and sharing one device

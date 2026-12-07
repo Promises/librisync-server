@@ -89,7 +89,7 @@ export const loginApi = {
       method: 'POST',
       body: { responseUrl },
     }),
-  credentials: (body: { provider: 'librofm' | 'chirp'; email: string; password: string }) =>
+  credentials: (body: { provider: 'librofm' | 'chirp' | 'audiobooksdotcom'; email: string; password: string }) =>
     request<AccountView>('/login/credentials', { method: 'POST', body }),
   librivox: () => request<AccountView>('/login/librivox', { method: 'POST' }),
 };

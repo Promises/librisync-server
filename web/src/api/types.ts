@@ -93,7 +93,7 @@ export type SetupRequest = Credentials & { setupCode: string };
 
 // ---- Providers ---------------------------------------------------------------------
 
-export type ProviderId = 'audible' | 'librofm' | 'chirp' | 'librivox';
+export type ProviderId = 'audible' | 'librofm' | 'chirp' | 'audiobooksdotcom' | 'librivox';
 
 /** `none`: no sign-in (LibriVox: `POST /login/librivox` adds the shelf). */
 export type LoginMethod = 'deviceCode' | 'externalBrowser' | 'credentials' | 'none';

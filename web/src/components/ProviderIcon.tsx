@@ -6,6 +6,7 @@ export const PROVIDER_NAMES: Record<ProviderId, string> = {
   audible: 'Audible',
   librofm: 'Libro.fm',
   chirp: 'Chirp',
+  audiobooksdotcom: 'Audiobooks.com',
   librivox: 'LibriVox',
 };
 
@@ -37,6 +38,10 @@ export function ProviderIcon({
       <BookOpen size={px} aria-hidden />
     ) : provider === 'librivox' ? (
       <Book size={px} aria-hidden />
+    ) : provider === 'audiobooksdotcom' ? (
+      <span className={styles.letter} aria-hidden>
+        A
+      </span>
     ) : (
       <span className={styles.letter} aria-hidden>
         C

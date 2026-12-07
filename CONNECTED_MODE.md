@@ -133,7 +133,7 @@ The web UI shows, per book, which devices want it (small "→ Pixel 6" chip), an
   multi-select for "Get on server" / "Server + phone".
 - **Accounts** → server accounts (`AccountView`): sync now, enable/back-fill toggles,
   remove, add account via the server's sign-in flows — Audible **device code** (open
-  amazon.{tld}/code on the same phone), Libro.fm/Chirp email + password, Audible
+  amazon.{tld}/code on the same phone), Libro.fm/Chirp/Audiobooks.com email + password, Audible
   external-browser as fallback. Cooldown and licence usage visible.
 - **Settings** → "LibriSync Server": connected server, device name, server status
   (queue length, next licence slot, health issues), Disconnect.

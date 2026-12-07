@@ -4,7 +4,7 @@ A step-by-step guide for people who have barely used Docker and never used git. 
 about fifteen minutes.
 
 **What you end up with:** a program running on a computer at home that keeps your
-Audible, Libro.fm and Chirp books downloaded as normal audio files, with a web page to
+Audible, Libro.fm, Chirp and Audiobooks.com books downloaded as normal audio files, with a web page to
 manage it and (optionally) the LibriSync phone app connected to it.
 
 ## What you need
@@ -12,7 +12,7 @@ manage it and (optionally) the LibriSync phone app connected to it.
 - **A computer that stays on.** A home server, a NAS that runs Docker (Synology, Unraid,
   …), a Raspberry Pi 4 or 5 with a 64-bit system, or a normal Windows/Mac/Linux PC. It
   needs about **1 GB of free memory** and room for your audiobooks.
-- **Your store logins** (Audible, Libro.fm and/or Chirp).
+- **Your store logins** (Audible, Libro.fm, Chirp and/or Audiobooks.com).
 
 You don't need git or any programming knowledge: the server comes ready-made, and Docker
 downloads it for you.
@@ -131,7 +131,7 @@ Go to **Accounts → Add account**:
 - **Audible:** choose your country, then **Sign in with a code**. The page shows a short
   code. Open the link it shows on any device, sign in to Amazon as usual, and type the
   code. Your password never goes through LibriSync.
-- **Libro.fm / Chirp:** your email and password.
+- **Libro.fm / Chirp / Audiobooks.com:** your email and password.
 
 The server reads your library straight away. **New purchases are downloaded
 automatically.** Your existing library is downloaded gradually: for Audible about 20 books
