@@ -381,6 +381,7 @@ export type Settings = {
     noSeriesFolderTemplate: string;
     format: OutputFormat;
     writeSidecars: boolean;
+    updateExistingTags: boolean;
   };
   sync: {
     /** 1..168 */

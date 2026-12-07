@@ -18,6 +18,10 @@ use crate::state::App;
 /// tag format. A book whose folder is gone, or whose files couldn't all be updated, keeps
 /// its old version and is tried again on the next run.
 pub async fn run_once(app: &App) -> anyhow::Result<()> {
+    if !app.settings().media.update_existing_tags {
+        tracing::debug!("Update tags: turned off in Settings → Media");
+        return Ok(());
+    }
     let version = TAG_FORMAT_VERSION as i64;
     let due: Vec<String> =
         sqlx::query_scalar("SELECT book_id FROM downloads WHERE tags_version < ? ORDER BY downloaded_at")
@@ -68,6 +72,34 @@ mod tests {
             .arg(path)
             .status()
             .is_ok_and(|s| s.success())
+    }
+
+    #[tokio::test]
+    async fn nothing_is_rewritten_when_the_setting_is_off() {
+        let (app, dir) = test_app().await;
+        let mut settings = app.settings();
+        settings.media.update_existing_tags = false;
+        app.set_settings(settings);
+        add_account(&app, "chirp:1", "chirp").await;
+        add_book(&app, "chirp:1", "chirp", "chirp_42", "The Book").await;
+        let file = dir.path().join("library/Ann Author/The Book/The Book.m4b");
+        if !old_book(&file) {
+            eprintln!("ffmpeg not available; skipping");
+            return;
+        }
+        let before = std::fs::read(&file).unwrap();
+        sqlx::query(
+            "INSERT INTO downloads (book_id, account_id, provider, output_path, format, downloaded_at)
+             VALUES ('chirp_42', 'chirp:1', 'chirp', 'Ann Author/The Book', 'm4b', '2026-11-30T00:00:00.000Z')",
+        )
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+        super::run_once(&app).await.unwrap();
+
+        assert_eq!(std::fs::read(&file).unwrap(), before, "file untouched");
+        assert!(!dir.path().join("library/Ann Author/The Book/metadata.opf").exists());
     }
 
     #[tokio::test]

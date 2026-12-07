@@ -520,6 +520,7 @@ type Settings = {
     noSeriesFolderTemplate: string;     // "{author}/{title}"
     format: 'm4b' | 'mp3';
     writeSidecars: boolean;
+    updateExistingTags: boolean;       // the "Update tags" task may retag earlier downloads (default true)
   };
   sync: { intervalHours: number /* 1..168 */; autoDownloadNew: boolean };
   backfill: {

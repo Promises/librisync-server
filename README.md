@@ -96,6 +96,9 @@ Books downloaded before this are updated by the **Update tags** task (System →
 runs after start-up and daily). Only the tags change: an M4B's metadata is rewritten
 in place without touching the audio, an MP3 is stream-copied, never re-encoded. A
 book already up to date is only read.
+Turn this off under **Settings → Media → Update tags of books already downloaded** if
+you'd rather your existing files weren't changed (Audiobookshelf rescans changed files,
+and backup tools may copy them again); new downloads are tagged either way.
 
 ## Configuration
 
