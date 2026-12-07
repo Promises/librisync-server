@@ -156,6 +156,7 @@ pub async fn add_book(app: &AppState, account: &str, provider: &str, id: &str, t
         &rust_core::storage::queries::StoreBook {
             source: provider,
             product_id: id,
+            isbn: None,
             title,
             subtitle: None,
             authors: &authors,

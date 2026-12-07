@@ -15,7 +15,7 @@ path = "src/main.rs"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 # The shared LibriSync core, pinned to a commit of the app repository. See README
 # "Updating the core" before bumping it.
-rust-core = { git = "https://github.com/Promises/LibriSync", rev = "1c2eccc0e603186deb73f82a2a51dbc93ad3c69b" }
+rust-core = { git = "https://github.com/Promises/LibriSync", rev = "0905f5dab6308decf4d5c3c859f6662adf0e0433" }
 
 # Must match rust-core's majors: two libsqlite3-sys versions won't link, and
 # `pipeline::run` takes rust-core's `reqwest::Client`.

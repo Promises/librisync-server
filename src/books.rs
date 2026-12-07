@@ -408,13 +408,38 @@ struct MetaRow {
     language: Option<String>,
     cover: Option<String>,
     source: String,
+    isbn: Option<String>,
+}
+
+/// A book's genres: every name on its category ladders (Audible gives e.g.
+/// "Science Fiction & Fantasy" › "Science Fiction"), broadest first, without repeats.
+/// Stores that give no categories yield none, and the pipeline falls back to "Audiobook".
+async fn genres(pool: &SqlitePool, book_id: i64) -> sqlx::Result<Vec<String>> {
+    let ladders: Vec<String> = sqlx::query_scalar(
+        "SELECT cl.ladder FROM core.BookCategories bc
+         JOIN core.CategoryLadders cl ON cl.category_ladder_id = bc.category_ladder_id
+         WHERE bc.book_id = ? ORDER BY cl.category_ladder_id",
+    )
+    .bind(book_id)
+    .fetch_all(pool)
+    .await?;
+    let mut out: Vec<String> = Vec::new();
+    for ladder in ladders {
+        for name in serde_json::from_str::<Vec<String>>(&ladder).unwrap_or_default() {
+            let name = name.trim();
+            if !name.is_empty() && !out.iter().any(|g| g.eq_ignore_ascii_case(name)) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Download metadata for one book, and its provider.
 pub async fn meta(pool: &SqlitePool, product_id: &str) -> sqlx::Result<Option<(BookMeta, String)>> {
     let row: Option<MetaRow> = sqlx::query_as(
         "SELECT book_id, title, subtitle, description, date_published, language,
-                COALESCE(picture_large, picture_id) AS cover, COALESCE(source, 'audible') AS source
+                COALESCE(picture_large, picture_id) AS cover, COALESCE(source, 'audible') AS source, isbn
          FROM core.Books WHERE audible_product_id = ?",
     )
     .bind(product_id)
@@ -439,9 +464,10 @@ pub async fn meta(pool: &SqlitePool, product_id: &str) -> sqlx::Result<Option<(B
         release_date: row.date_published.filter(|d| !d.is_empty()),
         description: Some(html_to_text(&row.description)).filter(|d| !d.is_empty()),
         language: row.language,
-        genres: Vec::new(),
+        genres: genres(pool, row.book_id).await?,
         asin: (row.source == "audible").then(|| product_id.to_string()),
-        isbn: (row.source == "librofm").then(|| product_id.to_string()),
+        isbn: row.isbn.filter(|i| !i.trim().is_empty()).or_else(|| (row.source == "librofm").then(|| product_id.to_string())),
+        source: Some(row.source.clone()),
         cover_url: row.cover.filter(|c| !c.trim().is_empty()),
     };
     Ok(Some((meta, row.source)))
