@@ -155,7 +155,7 @@ trusted proxy).
 `GET /api/v1/providers` → `ProviderInfo[]`
 
 ```ts
-type ProviderId = 'audible' | 'librofm' | 'chirp' | 'librivox';
+type ProviderId = 'audible' | 'librofm' | 'chirp' | 'audiobooksdotcom' | 'librivox';
 type ProviderInfo = {
   id: ProviderId; name: string;
   // 'none': no sign-in (LibriVox; add it with POST /login/librivox)
@@ -209,7 +209,7 @@ All login sessions live in memory for 15 minutes.
 | DELETE | `/api/v1/login/audible/device-code/{sessionId}` | cancel → `204` |
 | POST | `/api/v1/login/audible/external` | `{locale}` → `{ sessionId, url }` |
 | POST | `/api/v1/login/audible/external/{sessionId}` | `{ responseUrl }` → `AccountView` |
-| POST | `/api/v1/login/credentials` | `{provider: 'librofm'\|'chirp', email, password}` → `AccountView` |
+| POST | `/api/v1/login/credentials` | `{provider: 'librofm'\|'chirp'\|'audiobooksdotcom', email, password}` → `AccountView` |
 | POST | `/api/v1/login/librivox` | no body → `AccountView` of the LibriVox shelf (id `librivox`, name "LibriVox"); creates it if missing, idempotent |
 
 ```ts
@@ -240,7 +240,7 @@ type BookStatus = 'downloaded' | 'queued' | 'downloading' | 'wanted' | 'excluded
 // 'excluded': an Audible Plus catalogue title that would otherwise be 'wanted', while
 // audible.includePlusCatalog is off. Never picked by back-fill or new-purchase downloads.
 type BookView = {
-  id: string;                 // Books.audible_product_id (asin / chirp_<id> / librivox_<id> / isbn)
+  id: string;                 // Books.audible_product_id (asin / chirp_<id> / audiobooksdotcom_<id> / librivox_<id> / isbn)
   provider: ProviderId;
   accounts: string[];         // owning account ids
   title: string; subtitle: string | null;

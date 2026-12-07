@@ -1,7 +1,7 @@
 # LibriSync Server
 
 A self-hosted, Sonarr/Radarr-style service that keeps a local, DRM-free copy of every
-audiobook you have bought on **Audible**, **Libro.fm** and **Chirp**, plus any
+audiobook you have bought on **Audible**, **Libro.fm**, **Chirp** and **Audiobooks.com**, plus any
 public-domain **LibriVox** books you put on its shelf.
 
 - Syncs each account's library daily and downloads new purchases automatically.
@@ -49,7 +49,7 @@ Open `http://<host>:8383` and create the admin user. The setup page asks for a
 nobody else who can reach a fresh server can claim it. Then **Accounts → Add account**.
 
 **`/config` holds your store credentials** (the Audible device registration, the
-Libro.fm and Chirp tokens), so treat it as a secret and back it up. Point
+Libro.fm, Chirp and Audiobooks.com tokens; never a store password), so treat it as a secret and back it up. Point
 Audiobookshelf's library at the same folder you mount as `/audiobooks`.
 
 **Updating:** back up `/config`, then `docker compose pull && docker compose up -d`. Pin a
@@ -62,7 +62,7 @@ version (`:0.1.0`) instead of `:latest` if you'd rather update deliberately; the
 |---|---|
 | Audible (Amazon account) | **Sign in with a code.** The server shows a 5-letter code; enter it at `amazon.<tld>/code` on any device. Password, 2-step verification and CAPTCHAs all happen on Amazon's own page, so the server never sees your password. It registers its own device, separate from your phone. |
 | Audible (older Audible-only account) | **Sign in through the browser.** Open the link, sign in, then paste the final "page not found" URL back. |
-| Libro.fm, Chirp | Email and password. Chirp accounts that use Google or Apple sign-in have no password and can't be added. |
+| Libro.fm, Chirp, Audiobooks.com | Email and password, used once to get a token and not stored. Chirp and Audiobooks.com accounts that use Google, Apple or Amazon sign-in have no password and can't be added. |
 | LibriVox | Nothing to sign in to: LibriVox books are public domain and free. **Add account → LibriVox** adds a LibriVox shelf and opens **Library → Add LibriVox books**, where you search the catalogue or paste a list of ids or links (`817`, `https://librivox.org/the-time-machine-by-hg-wells/`, `https://archive.org/details/…`). Books on the shelf download in the background, or right away if you tick "Download right away". |
 
 ## How downloads are paced
@@ -80,7 +80,7 @@ defaults are deliberately conservative and every number can be changed under
 - new purchases go ahead of the back-fill; the back-fill can be limited to a nightly
   window
 
-Libro.fm and Chirp have no such limit; their downloads are limited only by the download
+Libro.fm, Chirp and Audiobooks.com have no such limit; their downloads are limited only by the download
 concurrency setting. LibriVox downloads come from archive.org, a volunteer-run service, so
 they run **one at a time** whatever the concurrency setting says.
 
@@ -372,7 +372,7 @@ cargo clippy --all-targets -- -D warnings
 
 ### Updating the core
 
-The Audible, Libro.fm, Chirp and LibriVox clients, the download pipeline and the core
+The Audible, Libro.fm, Chirp, Audiobooks.com and LibriVox clients, the download pipeline and the core
 database live in the LibriSync app repository
 ([`native/rust-core`](https://github.com/Promises/LibriSync/tree/main/native/rust-core)).
 This repository uses it as a git dependency pinned to one commit, so a core change only
