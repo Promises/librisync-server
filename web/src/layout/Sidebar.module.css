@@ -147,3 +147,9 @@
     display: inline-flex;
   }
 }
+
+.role {
+  color: var(--color-text-muted);
+  font-weight: 400;
+  opacity: 0.75;
+}

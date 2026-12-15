@@ -19,7 +19,7 @@ import {
 import { authApi } from '../api/endpoints';
 import { asset } from '../base';
 import type { EventStreamStatus } from '../api/events';
-import { keys, useAccounts, useQueue, useSystemStatus } from '../api/queries';
+import { keys, useAccounts, useMe, useQueue, useSystemStatus } from '../api/queries';
 import type { AuthState, HealthItem } from '../api/types';
 import { CountBubble, type Tone } from '../components/Badge';
 import { Button } from '../components/Button';
@@ -65,6 +65,7 @@ export function Sidebar({
   const accounts = useAccounts();
   const status = useSystemStatus();
   const theme = useTheme();
+  const me = useMe();
 
   const logout = useMutation({
     mutationFn: authApi.logout,
@@ -77,7 +78,10 @@ export function Sidebar({
 
   const queueCount = queue.data?.length ?? 0;
   const failedCount = queue.data?.filter((q) => q.state === 'failed').length ?? 0;
-  const accountProblems = (accounts.data ?? []).filter((a) => a.authStatus === 'expired' || a.cooldownUntil).length;
+  // Members are badged for their own accounts only.
+  const accountProblems = (accounts.data ?? [])
+    .filter((a) => me.canManage(a.owner?.id))
+    .filter((a) => a.authStatus === 'expired' || a.cooldownUntil).length;
   const healthErrors = health.filter((h) => h.type === 'error').length;
   const healthWarnings = health.filter((h) => h.type === 'warning').length;
 
@@ -115,6 +119,8 @@ export function Sidebar({
     },
   ];
 
+  const ADMIN_ONLY = ['/connect', '/system'];
+  const visible = me.isAdmin ? items : items.filter((i) => !ADMIN_ONLY.includes(i.to));
   const ThemeIcon = THEME_META[theme.preference].Icon;
 
   return (
@@ -137,7 +143,7 @@ export function Sidebar({
 
       <nav className={styles.nav}>
         <ul>
-          {items.map(({ to, label, Icon, badge }) => (
+          {visible.map(({ to, label, Icon, badge }) => (
             <li key={to}>
               <NavLink
                 to={to}
@@ -158,8 +164,9 @@ export function Sidebar({
           {STREAM_LABEL[streamStatus]}
         </p>
         <div className={styles.footerRow}>
-          <span className={styles.user} title={username ?? undefined}>
+          <span className={styles.user} title={username ? `${username}${me.role ? ` (${me.role})` : ''}` : undefined}>
             {username ?? 'Signed in'}
+            {me.role === 'admin' && <span className={styles.role}> · admin</span>}
           </span>
           <Button
             variant="ghost"

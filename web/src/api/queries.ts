@@ -5,11 +5,13 @@ import {
   booksApi,
   devicesApi,
   historyApi,
+  invitesApi,
   notificationsApi,
   providersApi,
   queueApi,
   settingsApi,
   systemApi,
+  usersApi,
 } from './endpoints';
 import type { BookQuery, HistoryQuery, LogLevel, PageParams } from './types';
 
@@ -29,6 +31,8 @@ export const keys = {
   settings: ['settings'] as const,
   notifications: ['notifications'] as const,
   devices: ['devices'] as const,
+  users: ['users'] as const,
+  invites: ['invites'] as const,
   status: ['system', 'status'] as const,
   health: ['system', 'health'] as const,
   tasks: ['system', 'tasks'] as const,
@@ -98,3 +102,25 @@ export const useLog = (lines: number, level: LogLevel, autoRefresh: boolean) =>
     queryFn: () => systemApi.log(lines, level),
     refetchInterval: autoRefresh ? 5_000 : false,
   });
+
+export const useUsers = () => useQuery({ queryKey: keys.users, queryFn: usersApi.list });
+
+export const useInvites = (enabled: boolean) =>
+  useQuery({ queryKey: keys.invites, queryFn: invitesApi.list, enabled });
+
+/** The signed-in user (multi-user): id, role and the name to show. */
+export function useMe() {
+  const auth = useAuthState();
+  const a = auth.data;
+  const isAdmin = (a?.role ?? 'admin') === 'admin';
+  return {
+    userId: a?.userId ?? null,
+    username: a?.username ?? null,
+    displayName: a?.displayName ?? null,
+    name: a?.displayName || a?.username || null,
+    role: a?.role ?? null,
+    isAdmin,
+    /** May the signed-in user change something owned by `ownerId` (null = communal)? */
+    canManage: (ownerId: number | null | undefined) => isAdmin || (ownerId != null && ownerId === a?.userId),
+  };
+}

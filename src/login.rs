@@ -228,6 +228,7 @@ pub async fn start_device_code(app: &AppState, locale_code: &str, actor: Actor) 
 
 /// Poll Amazon until the user confirms the code, the pair expires, or the session is
 /// cancelled. Honours Amazon's polling interval and its backoff requests.
+#[allow(clippy::too_many_arguments)]
 async fn poll_device_code(
     app: AppState,
     id: String,

@@ -104,3 +104,11 @@
     scroll-margin-top: calc(var(--header-height) + var(--space-3));
   }
 }
+
+/* Multi-user: a member's settings page (no table of contents). */
+.memberStack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  max-width: 820px;
+}

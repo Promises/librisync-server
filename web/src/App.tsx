@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactElement } from 'react';
 import { MutationCache, QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
-import { createBrowserRouter, Navigate, Route, RouterProvider, Routes } from 'react-router';
+import { createBrowserRouter, matchPath, Navigate, Route, RouterProvider, Routes, useLocation } from 'react-router';
 import { ApiError, errorMessage, onUnauthorized } from './api/client';
 import { BASE } from './base';
 import { keys, useAuthState } from './api/queries';
@@ -13,6 +13,7 @@ import { Layout } from './layout/Layout';
 import { AccountsPage } from './pages/accounts/AccountsPage';
 import { ActivityPage } from './pages/activity/ActivityPage';
 import { AuthPage } from './pages/auth/AuthPage';
+import { InvitePage } from './pages/invite/InvitePage';
 import { ConnectPage } from './pages/connect/ConnectPage';
 import { LibraryPage } from './pages/library/LibraryPage';
 import { LibrivoxPage } from './pages/librivox/LibrivoxPage';
@@ -71,6 +72,10 @@ function UnauthorizedWatcher() {
 
 function AuthGate() {
   const auth = useAuthState();
+  const location = useLocation();
+  // Invite and reset links work signed in or not (a reset link signs you in as its user).
+  const invite = matchPath('/invite/:token', location.pathname);
+  if (invite?.params.token) return <InvitePage token={invite.params.token} />;
 
   if (auth.isPending) {
     return (
@@ -90,10 +95,12 @@ function AuthGate() {
   }
   if (auth.data.setupRequired) return <AuthPage mode="setup" />;
   if (!auth.data.authenticated) return <AuthPage mode="login" />;
+  const isAdmin = (auth.data.role ?? 'admin') === 'admin';
+  const adminOnly = (el: ReactElement) => (isAdmin ? el : <Navigate to="/library" replace />);
 
   return (
     <Routes>
-      <Route element={<Layout username={auth.data.username} />}>
+      <Route element={<Layout username={auth.data.displayName || auth.data.username} />}>
         <Route index element={<Navigate to="/library" replace />} />
         <Route path="library" element={<LibraryPage />} />
         <Route path="library/librivox" element={<LibrivoxPage />} />
@@ -102,9 +109,9 @@ function AuthGate() {
         <Route path="wanted" element={<WantedPage />} />
         <Route path="accounts" element={<AccountsPage />} />
         <Route path="settings" element={<SettingsPage />} />
-        <Route path="connect" element={<ConnectPage />} />
-        <Route path="system" element={<Navigate to="/system/status" replace />} />
-        <Route path="system/:tab" element={<SystemPage />} />
+        <Route path="connect" element={adminOnly(<ConnectPage />)} />
+        <Route path="system" element={adminOnly(<Navigate to="/system/status" replace />)} />
+        <Route path="system/:tab" element={adminOnly(<SystemPage />)} />
         <Route path="*" element={<NotFoundPage />} />
       </Route>
     </Routes>

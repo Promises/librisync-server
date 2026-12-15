@@ -2,7 +2,7 @@ import { Link, useNavigate } from 'react-router';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { KeyRound, Plus, RefreshCw, Snowflake, Trash2 } from 'lucide-react';
 import { accountsApi } from '../../api/endpoints';
-import { keys, useProviders } from '../../api/queries';
+import { keys, useMe, useProviders } from '../../api/queries';
 import type { AccountPatch, AccountView } from '../../api/types';
 import { Badge } from '../../components/Badge';
 import { Button } from '../../components/Button';
@@ -46,6 +46,10 @@ export function AccountCard({ account, onReauth }: { account: AccountView; onRea
   const providers = useProviders();
   const now = useNow();
   const navigate = useNavigate();
+  const me = useMe();
+  /** Multi-user: only the owner (or an admin) changes an account; everyone sees it. */
+  const canManage = me.canManage(account.owner?.id);
+  const ownerLabel = account.owner ? (account.owner.id === me.userId ? 'You' : account.owner.name) : null;
 
   const locale = account.locale
     ? (providers.data?.find((p) => p.id === account.provider)?.locales.find((l) => l.code === account.locale)?.name ??
@@ -116,11 +120,11 @@ export function AccountCard({ account, onReauth }: { account: AccountView; onRea
       title: `Remove ${account.name}?`,
       message: (
         <p>
-          LibriSync stops syncing and downloading from this account. Books already downloaded stay in the library
-          folder.
+          LibriSync forgets this account's sign-in and stops syncing and downloading from it. Books already downloaded
+          stay in the shared library{account.owner ? `, still credited to ${account.owner.name}` : ''}.
         </p>
       ),
-      confirmLabel: 'Remove account',
+      confirmLabel: 'Disconnect account',
       tone: 'danger',
       checkbox: isAudible
         ? { label: 'Also deregister this device from the Amazon account', defaultChecked: true }
@@ -140,6 +144,7 @@ export function AccountCard({ account, onReauth }: { account: AccountView; onRea
           <p className={styles.muted}>
             {providerName(account.provider)}
             {locale ? ` · ${locale}` : ''}
+            {ownerLabel ? ` · ${ownerLabel === 'You' ? 'yours' : `${ownerLabel}'s`}` : isShelf ? ' · shared' : ''}
           </p>
         </div>
         {account.syncing ? (
@@ -163,13 +168,17 @@ export function AccountCard({ account, onReauth }: { account: AccountView; onRea
             tone="danger"
             title="Sign-in expired"
             action={
-              <Button size="sm" variant="primary" icon={<KeyRound size={14} />} onClick={() => onReauth(account)}>
-                Sign in again
-              </Button>
+              canManage ? (
+                <Button size="sm" variant="primary" icon={<KeyRound size={14} />} onClick={() => onReauth(account)}>
+                  Sign in again
+                </Button>
+              ) : undefined
             }
           >
-            The store no longer accepts this account's credentials. Signing in again keeps its settings, history and
-            downloads.
+            The store no longer accepts this account's credentials.{' '}
+            {canManage
+              ? 'Signing in again keeps its settings, history and downloads.'
+              : `Ask ${account.owner?.name ?? 'an admin'} to sign in again.`}
           </Banner>
         )}
 
@@ -178,9 +187,11 @@ export function AccountCard({ account, onReauth }: { account: AccountView; onRea
             tone="warning"
             title={`Licence cooldown: ${formatDuration(cooldownMs / 1000)} left`}
             action={
-              <Button size="sm" variant="ghost" onClick={() => void onClearCooldown()} loading={clearCooldown.isPending}>
-                Clear cooldown
-              </Button>
+              canManage ? (
+                <Button size="sm" variant="ghost" onClick={() => void onClearCooldown()} loading={clearCooldown.isPending}>
+                  Clear cooldown
+                </Button>
+              ) : undefined
             }
           >
             Audible is throttling licence requests
@@ -262,14 +273,14 @@ export function AccountCard({ account, onReauth }: { account: AccountView; onRea
                 label="Scheduled sync"
                 description="Include this account in the regular library sync."
                 checked={account.enabled}
-                disabled={patch.isPending}
+                disabled={patch.isPending || !canManage}
                 onChange={(enabled) => patch.mutate({ enabled })}
               />
               <Switch
                 label="Download new purchases"
                 description="Queue books bought after the first sync as soon as they appear."
                 checked={account.autoDownloadNew}
-                disabled={patch.isPending}
+                disabled={patch.isPending || !canManage}
                 onChange={(autoDownloadNew) => patch.mutate({ autoDownloadNew })}
               />
             </>
@@ -284,18 +295,24 @@ export function AccountCard({ account, onReauth }: { account: AccountView; onRea
                   : 'Download books owned before the first sync in the background.'
             }
             checked={account.backfill}
-            disabled={patch.isPending}
+            disabled={patch.isPending || !canManage}
             onChange={(backfill) => patch.mutate({ backfill })}
           />
         </div>
       </div>
 
       <footer className={styles.footer}>
-        <Button variant="ghost" icon={<Trash2 size={16} />} onClick={() => void onRemove()} loading={remove.isPending}>
-          Remove
-        </Button>
+        {canManage ? (
+          <Button variant="ghost" icon={<Trash2 size={16} />} onClick={() => void onRemove()} loading={remove.isPending}>
+            Disconnect
+          </Button>
+        ) : (
+          <span className={styles.muted}>
+            {account.owner ? `Connected by ${account.owner.name}` : 'Managed by the admin'}
+          </span>
+        )}
         <div className={styles.footerActions}>
-          {isAudible && account.authStatus !== 'expired' && (
+          {canManage && isAudible && account.authStatus !== 'expired' && (
             <Button variant="ghost" icon={<KeyRound size={16} />} onClick={() => onReauth(account)}>
               Sign in again
             </Button>
@@ -304,7 +321,7 @@ export function AccountCard({ account, onReauth }: { account: AccountView; onRea
             <Button icon={<Plus size={16} />} onClick={() => void navigate('/library/librivox')}>
               Add books
             </Button>
-          ) : (
+          ) : !canManage ? null : (
             <Button
               icon={<RefreshCw size={16} />}
               onClick={() => sync.mutate()}

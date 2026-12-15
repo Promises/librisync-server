@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 import { ArrowDownWideNarrow, ArrowUpNarrowWide, Download, LayoutGrid, Library, Plus, Rows3, Search, X } from 'lucide-react';
-import { useAccounts, useBooks, useQueue } from '../../api/queries';
+import { useAccounts, useBooks, useQueue, useUsers, useMe } from '../../api/queries';
 import type { BookSort, BookStatus, BookView, ProviderId, QueueItem, SortDir } from '../../api/types';
 import { Button } from '../../components/Button';
 import { EmptyState, ErrorState, SkeletonRows } from '../../components/Feedback';
@@ -43,6 +43,7 @@ function useLibraryParams() {
     search: get('q') ?? '',
     provider: (PROVIDERS as string[]).includes(get('provider') ?? '') ? (get('provider') as ProviderId) : undefined,
     account: get('account') ?? undefined,
+    owner: get('owner') ?? undefined,
     status: parseStatus(get('status')),
     sort: (SORTS.some((s) => s.value === get('sort')) ? get('sort') : 'added') as BookSort,
     dir: (get('dir') === 'asc' ? 'asc' : 'desc') as SortDir,
@@ -85,6 +86,7 @@ export function LibraryPage() {
     search: p.search || undefined,
     provider: p.provider,
     account: p.account,
+    owner: p.owner,
     status: p.status.length ? p.status : undefined,
     sort: p.sort,
     dir: p.dir,
@@ -93,7 +95,12 @@ export function LibraryPage() {
   };
   const books = useBooks(query);
   const accounts = useAccounts();
+  const users = useUsers();
+  const me = useMe();
   const queue = useQueue();
+  const people = (users.data ?? [])
+    .map((u) => ({ id: u.id, name: 'name' in u ? u.name : u.displayName || u.username }))
+    .filter((u) => u.id !== me.userId);
 
   const queueByBook = useMemo(() => {
     const map = new Map<string, QueueItem>();
@@ -102,7 +109,7 @@ export function LibraryPage() {
   }, [queue.data]);
 
   // A new filter is a new result set; a selection across it would be confusing.
-  const filterKey = JSON.stringify([p.search, p.provider, p.account, p.status]);
+  const filterKey = JSON.stringify([p.search, p.provider, p.account, p.owner, p.status]);
   useEffect(() => setSelected(new Set()), [filterKey]);
 
   const bulk = useBulkDownload(() => setSelected(new Set()));
@@ -125,7 +132,7 @@ export function LibraryPage() {
       return next;
     });
 
-  const filtersActive = Boolean(p.search || p.provider || p.account || p.status.length);
+  const filtersActive = Boolean(p.search || p.provider || p.account || p.owner || p.status.length);
   const openBook = (b: BookView) => update({ book: b.id }, false);
   const hasShelf = accounts.data?.some((a) => a.provider === 'librivox') ?? false;
 
@@ -167,6 +174,22 @@ export function LibraryPage() {
             </option>
           ))}
         </Select>
+        {people.length > 0 && (
+          <Select
+            aria-label="Whose books"
+            value={p.owner ?? ''}
+            onChange={(e) => update({ owner: e.target.value })}
+            className={styles.compactSelect}
+          >
+            <option value="">Everyone's books</option>
+            <option value="me">My books</option>
+            {people.map((u) => (
+              <option key={u.id} value={String(u.id)}>
+                {u.name}'s books
+              </option>
+            ))}
+          </Select>
+        )}
         <Select
           aria-label="Account"
           value={p.account ?? ''}
@@ -255,7 +278,7 @@ export function LibraryPage() {
               <Button
                 onClick={() => {
                   setSearchInput('');
-                  update({ q: null, provider: null, account: null, status: null });
+                  update({ q: null, provider: null, account: null, owner: null, status: null });
                 }}
               >
                 Clear filters

@@ -18,6 +18,12 @@ import type {
   LibrivoxBook,
   HistoryItem,
   HistoryQuery,
+  InviteCheck,
+  InviteView,
+  IssuedLink,
+  PublicUser,
+  Role,
+  UserView,
   LogLevel,
   LogLine,
   Notification,
@@ -54,6 +60,26 @@ export const authApi = {
   logout: () => request<void>('/auth/logout', { method: 'POST' }),
   changePassword: (body: { currentPassword: string; newPassword: string }) =>
     request<void>('/auth/password', { method: 'POST', body }),
+  updateProfile: (body: { displayName: string | null }) =>
+    request<UserView>('/auth/profile', { method: 'PATCH', body }),
+  checkInvite: (token: string) => request<InviteCheck>('/auth/invite/check', { method: 'POST', body: { token } }),
+  acceptInvite: (body: { token: string; username?: string; displayName?: string; password: string }) =>
+    request<void>('/auth/invite/accept', { method: 'POST', body }),
+};
+
+export const usersApi = {
+  /** Admins get `UserView[]`, members `PublicUser[]`. */
+  list: () => request<(UserView | PublicUser)[]>('/users'),
+  patch: (id: number, body: { role?: Role; disabled?: boolean; displayName?: string | null }) =>
+    request<UserView>(`/users/${seg(id)}`, { method: 'PATCH', body }),
+  remove: (id: number) => request<void>(`/users/${seg(id)}`, { method: 'DELETE' }),
+  resetLink: (id: number) => request<IssuedLink>(`/users/${seg(id)}/reset-link`, { method: 'POST' }),
+};
+
+export const invitesApi = {
+  list: () => request<InviteView[]>('/invites'),
+  create: (body: { role: Role; displayName?: string }) => request<IssuedLink>('/invites', { method: 'POST', body }),
+  revoke: (id: number) => request<void>(`/invites/${seg(id)}`, { method: 'DELETE' }),
 };
 
 export const providersApi = {
@@ -101,6 +127,7 @@ function bookQuery(q: BookQuery) {
     search: q.search,
     provider: q.provider,
     account: q.account,
+    owner: q.owner,
     status: q.status,
     sort: q.sort,
     dir: q.dir,

@@ -3,7 +3,7 @@ import { useBlocker } from 'react-router';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { isApiError } from '../../api/client';
 import { settingsApi } from '../../api/endpoints';
-import { keys, useSettings } from '../../api/queries';
+import { keys, useMe, useSettings } from '../../api/queries';
 import type { Settings } from '../../api/types';
 import { Button } from '../../components/Button';
 import { useConfirm } from '../../components/Confirm';
@@ -22,10 +22,32 @@ import {
 } from './SettingsSections';
 import { DevicesCard } from './DevicesCard';
 import { PasswordCard } from './PasswordCard';
+import { ProfileCard } from './ProfileCard';
+import { UsersCard } from './UsersCard';
 import { validateSettings, type FieldErrors } from './validate';
 import styles from './SettingsPage.module.css';
 
 export function SettingsPage() {
+  const me = useMe();
+  if (!me.isAdmin) return <MemberSettings />;
+  return <AdminSettings />;
+}
+
+/** Members: their profile, their phones and their password. Server settings are the admin's. */
+function MemberSettings() {
+  return (
+    <>
+      <PageHeader title="Settings" subtitle="Your profile, your paired phones and your password." />
+      <div className={styles.memberStack}>
+        <ProfileCard />
+        <DevicesCard />
+        <PasswordCard />
+      </div>
+    </>
+  );
+}
+
+function AdminSettings() {
   const settings = useSettings();
 
   return (
@@ -140,6 +162,12 @@ function SettingsForm({ saved }: { saved: Settings }) {
             </li>
           ))}
           <li>
+            <a href="#users">Users</a>
+          </li>
+          <li>
+            <a href="#profile">Profile</a>
+          </li>
+          <li>
             <a href="#devices">Devices</a>
           </li>
           <li>
@@ -187,6 +215,8 @@ function SettingsForm({ saved }: { saved: Settings }) {
         )}
       </form>
       <div className={styles.after}>
+        <UsersCard />
+        <ProfileCard />
         <DevicesCard />
         <PasswordCard />
       </div>

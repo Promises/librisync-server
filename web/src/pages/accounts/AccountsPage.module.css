@@ -4,3 +4,17 @@
   gap: var(--space-3);
   align-items: start;
 }
+
+.group + .group {
+  margin-top: var(--space-5, 2rem);
+}
+
+.groupTitle {
+  margin-bottom: var(--space-2);
+  font-size: var(--text-md);
+  color: var(--color-text-muted);
+}
+
+.welcome {
+  margin-bottom: var(--space-4);
+}

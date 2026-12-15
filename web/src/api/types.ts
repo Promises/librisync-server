@@ -81,10 +81,57 @@ export type LogLine = {
 
 // ---- Auth --------------------------------------------------------------------------
 
+export type Role = 'admin' | 'member';
+
 export type AuthState = {
   setupRequired: boolean;
   authenticated: boolean;
   username: string | null;
+  /** Multi-user: the signed-in user (null for the API key or a device). */
+  userId?: number | null;
+  displayName?: string | null;
+  role?: Role | null;
+};
+
+/** A person, as shown next to what they own or contributed. */
+export type OwnerRef = { id: number; name: string };
+
+/** `GET /users` as an admin. */
+export type UserView = {
+  id: number;
+  username: string;
+  displayName: string | null;
+  role: Role;
+  disabled: boolean;
+  createdAt: Timestamp;
+  accountCount: number;
+};
+
+/** `GET /users` as a member: names only. */
+export type PublicUser = { id: number; name: string };
+
+export type InviteView = {
+  id: number;
+  purpose: 'invite' | 'reset';
+  role: Role;
+  displayName: string | null;
+  userId: number | null;
+  username: string | null;
+  createdAt: Timestamp;
+  expiresAt: Timestamp;
+  usedAt: Timestamp | null;
+  revoked: boolean;
+};
+
+/** A freshly issued invite/reset link; `token` is shown only now. */
+export type IssuedLink = InviteView & { token: string; url: string | null };
+
+export type InviteCheck = {
+  purpose: 'invite' | 'reset';
+  role: Role;
+  displayName: string | null;
+  username: string | null;
+  expiresAt: Timestamp;
 };
 
 export type Credentials = { username: string; password: string };
@@ -140,6 +187,8 @@ export type AccountView = {
   /** null for DRM-free providers. */
   dailyLicenceCap: number | null;
   authStatus: 'ok' | 'expired' | 'unknown';
+  /** Who connected it; null = communal (LibriVox) or admin-managed. */
+  owner: OwnerRef | null;
 };
 
 export type AccountPatch = Partial<Pick<AccountView, 'enabled' | 'autoDownloadNew' | 'backfill'>>;
@@ -195,6 +244,18 @@ export type BookView = {
   backoffUntil: Timestamp | null;
   /** Paired devices waiting for this book ("server + phone"). */
   wantedBy: WantedBy[];
+  /** The people whose accounts own this book. */
+  owners: BookOwner[];
+  /** Whose library the downloaded copy came from. */
+  contributor: { userId: number | null; name: string } | null;
+};
+
+export type BookOwner = {
+  accountId: string;
+  accountName: string;
+  provider: ProviderId;
+  userId: number | null;
+  name: string | null;
 };
 
 export type WantedBy = { deviceId: string; name: string };
@@ -250,6 +311,8 @@ export type BookQuery = PageParams & {
   search?: string;
   provider?: ProviderId;
   account?: string;
+  /** A user id, or `me`. */
+  owner?: string;
   status?: BookStatus[];
   sort?: BookSort;
   dir?: SortDir;
@@ -350,6 +413,8 @@ export type HistoryItem = {
   title: string | null;
   message: string;
   data: Record<string, unknown> | null;
+  /** The person who did it, when a person did. */
+  actor?: OwnerRef | null;
 };
 
 export type HistoryQuery = PageParams & {
@@ -477,6 +542,8 @@ export type DeviceView = {
   platform: string;
   createdAt: Timestamp;
   lastSeen: Timestamp | null;
+  /** The user who paired it. */
+  userId?: number | null;
 };
 
 /** Where the pairing address comes from, in order of precedence. */

@@ -99,7 +99,12 @@ export function HistoryTab() {
                             <span>{h.title}</span>
                           ))}
                       </p>
-                      {h.message && <p className={styles.message}>{h.message}</p>}
+                      {h.message && (
+                        <p className={styles.message}>
+                          {h.message}
+                          {h.actor ? ` · by ${h.actor.name}` : ''}
+                        </p>
+                      )}
                     </td>
                     <td className={t.hideOnPhone}>{accountName(h.accountId) ?? '—'}</td>
                     <td className={styles.when}>

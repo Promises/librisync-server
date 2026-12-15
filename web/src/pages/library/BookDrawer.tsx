@@ -152,9 +152,21 @@ function BookDetails({ book }: { book: BookDetail }) {
           <dd>{formatDate(book.addedAt)}</dd>
         </div>
         <div>
-          <dt>{book.accounts.length === 1 ? 'Account' : 'Accounts'}</dt>
-          <dd>{accountNames.join(', ') || '—'}</dd>
+          <dt>{book.owners.length === 1 ? 'Owned by' : 'Owners'}</dt>
+          <dd>
+            {book.owners.length
+              ? book.owners
+                  .map((o) => `${o.name ?? 'Shared'} (${accountNames[book.accounts.indexOf(o.accountId)] ?? o.accountName})`)
+                  .join(', ')
+              : accountNames.join(', ') || '—'}
+          </dd>
         </div>
+        {book.contributor && (
+          <div>
+            <dt>From the library of</dt>
+            <dd>{book.contributor.name}</dd>
+          </div>
+        )}
         <div>
           <dt>Product id</dt>
           <dd className={styles.mono}>{book.id}</dd>
