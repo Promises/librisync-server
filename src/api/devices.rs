@@ -22,8 +22,9 @@ fn device_of(p: &Principal) -> ApiResult<&DeviceView> {
     p.device.as_ref().ok_or_else(|| ApiError::forbidden("Only a paired device can do this"))
 }
 
+/// A web UI user (admin or member) or the API key: not a paired device.
 fn require_admin(p: &Principal) -> ApiResult<()> {
-    if p.is_admin() {
+    if p.device.is_none() {
         Ok(())
     } else {
         Err(ApiError::forbidden("A paired device can't manage devices"))
@@ -48,7 +49,7 @@ pub async fn create_pairing(
     Extension(principal): Extension<Principal>,
 ) -> ApiResult<Json<PairingCode>> {
     require_admin(&principal)?;
-    let (code, expires_at) = devices::create_pairing_code(&app.db).await?;
+    let (code, expires_at) = devices::create_pairing_code(&app.db, principal.user_id()).await?;
     tracing::info!("Pairing code issued (valid until {expires_at})");
     let (url, url_source) = app.pairing_url().unzip();
     Ok(Json(PairingCode { code, expires_at, url, url_source }))
@@ -68,7 +69,7 @@ pub async fn pairing_qr(
 ) -> ApiResult<Response> {
     require_admin(&principal)?;
     let server_url = super::files::public_base(&app, &client, &headers, &uri)?;
-    let (code, expires_at) = devices::create_pairing_code(&app.db).await?;
+    let (code, expires_at) = devices::create_pairing_code(&app.db, principal.user_id()).await?;
     let link = pairing_link(&server_url, &code);
     let svg = qrcode::QrCode::new(link.as_bytes())
         .map_err(|e| ApiError::internal(format!("QR code: {e}")))?
@@ -147,25 +148,25 @@ pub async fn pair(
     let platform = clean(body.platform.as_deref(), "platform", devices::PLATFORM_MAX, false)?
         .unwrap_or_else(|| "unknown".into());
 
-    let (how, cap) = if let Some(key) = api_key {
+    let (how, cap, owner) = if let Some(key) = api_key {
         if !auth::check_api_key(&app, &key, &client).map_err(|l| ApiError::rate_limited(&l))? {
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid API key"));
         }
-        ("the API key", Some(devices::MAX_API_KEY_DEVICES))
+        ("the API key", Some(devices::MAX_API_KEY_DEVICES), None)
     } else {
         let code = clean(body.code.as_deref(), "code", 64, true)?.unwrap_or_default();
-        if !devices::consume_code(&app.db, &code).await? {
+        let Some(owner) = devices::consume_code(&app.db, &code).await? else {
             // fail2ban matches this line (README).
             tracing::warn!("Invalid pairing code from {}", client.ip_str());
             app.auth_limiter.fail(Kind::PairingCode, client.ip);
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid or expired pairing code"));
-        }
-        ("a pairing code", None)
+        };
+        ("a pairing code", None, owner)
     };
 
     // Only the API-key path is capped: a code is one admin-issued device each, while a
     // key (on a demo server, handed to reviewers) could otherwise mint devices forever.
-    let Some((device, token)) = devices::create_device(&app.db, &name, &platform, cap).await? else {
+    let Some((device, token)) = devices::create_device(&app.db, &name, &platform, cap, owner).await? else {
         tracing::warn!("Refused API-key pairing from {}: {} devices already paired", client.ip_str(), devices::MAX_API_KEY_DEVICES);
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -183,7 +184,13 @@ pub async fn pair(
 
 pub async fn list(State(app): State<AppState>, Extension(principal): Extension<Principal>) -> ApiResult<Json<Vec<DeviceView>>> {
     require_admin(&principal)?;
-    Ok(Json(devices::list(&app.db).await?))
+    let mut list = devices::list(&app.db).await?;
+    // Members see their own phones; admins see every device.
+    if !principal.is_admin() {
+        let me = principal.user_id();
+        list.retain(|d| d.user_id.is_some() && d.user_id == me);
+    }
+    Ok(Json(list))
 }
 
 pub async fn revoke(
@@ -192,6 +199,15 @@ pub async fn revoke(
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     require_admin(&principal)?;
+    if !principal.is_admin() {
+        let owner: Option<Option<i64>> = sqlx::query_scalar("SELECT user_id FROM devices WHERE id = ? AND revoked = 0")
+            .bind(&id)
+            .fetch_optional(&app.db)
+            .await?;
+        if !principal.actor().may_manage(owner.flatten()) {
+            return Err(ApiError::not_found("No such device"));
+        }
+    }
     if !devices::revoke(&app.db, &id).await? {
         return Err(ApiError::not_found("No such device"));
     }
@@ -266,7 +282,7 @@ pub async fn add_want(
     check_force(&app, &principal, body.force)?;
     let book = view_or_404(&app, &body.book_id).await?;
     if body.queue_on_server && book.status != "downloaded" {
-        queue::enqueue(&app, &book.id, Priority::Manual, body.force).await.map_err(enqueue_error)?;
+        queue::enqueue_for(&app, &book.id, Priority::Manual, body.force, principal.user_id()).await.map_err(enqueue_error)?;
     }
     devices::add_want(&app.db, &device.id, &book.id).await?;
     app.hub.publish("wantChanged", &json!({ "deviceId": device.id, "bookId": book.id }));

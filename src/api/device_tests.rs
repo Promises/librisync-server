@@ -866,8 +866,9 @@ async fn lockdown_leaves_browsing_and_downloads_but_refuses_every_change_except_
 
 /// A signed-in admin session cookie (`librisync_session=…`), creating the admin if needed.
 async fn admin_cookie(app: &AppState) -> String {
-    let user = match crate::auth::first_user(&app.db).await.unwrap() {
-        Some((id, _, _)) => id,
+    let first: Option<i64> = sqlx::query_scalar("SELECT id FROM users ORDER BY id LIMIT 1").fetch_optional(&app.db).await.unwrap();
+    let user = match first {
+        Some(id) => id,
         None => crate::auth::create_first_user(&app.db, "admin", "long enough").await.unwrap().unwrap(),
     };
     format!("librisync_session={}", crate::auth::create_session(&app.db, user).await.unwrap())
@@ -1042,7 +1043,7 @@ async fn api_key_pairing_stops_at_the_device_cap_but_codes_do_not() {
     let (app, _dir) = test_app().await;
     let max = crate::devices::MAX_API_KEY_DEVICES;
     for i in 0..max - 1 {
-        crate::devices::create_device(&app.db, &format!("Phone {i}"), "android", None).await.unwrap().unwrap();
+        crate::devices::create_device(&app.db, &format!("Phone {i}"), "android", None, None).await.unwrap().unwrap();
     }
     let key = app.api_key();
     let pair_with_key = || call(&app, req("POST", "/api/v1/devices/pair", &[("x-api-key", &key)], Some(json!({ "name": "Reviewer", "platform": "android" }))));

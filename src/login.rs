@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::auth::Actor;
 use crate::accounts::{self, AccountView};
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -146,9 +147,20 @@ async fn account_json(
 /// Save a signed-in Audible account. When it replaces an existing registration of the
 /// same account (signing in again), the old device is deregistered afterwards, best
 /// effort: it would otherwise linger in the customer's Amazon device list.
-async fn save_audible_account(app: &AppState, account_id: &str, json: &Value) -> anyhow::Result<AccountView> {
+async fn save_audible_account(app: &AppState, account_id: &str, json: &Value, actor: &Actor) -> anyhow::Result<AccountView> {
+    // Someone else's account: refuse, and take back the registration Amazon just made.
+    if let Err(e) = accounts::check_claim(app, account_id, actor).await {
+        if let Ok(fresh) = serde_json::from_value::<rust_core::api::auth::Account>(json.clone()) {
+            tokio::spawn(async move {
+                if let Err(e) = rust_core::api::auth::deregister_device(&fresh).await {
+                    tracing::warn!("Could not deregister a refused Audible registration: {e}");
+                }
+            });
+        }
+        return Err(e);
+    }
     let previous = accounts::load_json(app, account_id).await.ok().flatten();
-    let view = accounts::add(app, account_id, json).await?;
+    let view = accounts::add(app, account_id, json, actor).await?;
     if let Some(old) = previous.and_then(|p| device_to_deregister(&p, json)) {
         tokio::spawn(async move {
             match rust_core::api::auth::deregister_device(&old).await {
@@ -179,7 +191,7 @@ fn device_to_deregister(previous: &Value, new: &Value) -> Option<rust_core::api:
     serde_json::from_value(previous.clone()).ok()
 }
 
-pub async fn start_device_code(app: &AppState, locale_code: &str) -> Result<DeviceCodeSession, ApiError> {
+pub async fn start_device_code(app: &AppState, locale_code: &str, actor: Actor) -> Result<DeviceCodeSession, ApiError> {
     let locale = locale(locale_code)?;
     let serial = generate_device_serial();
     // The pair's lifetime counts from when Amazon issued it, so measure from just
@@ -210,7 +222,7 @@ pub async fn start_device_code(app: &AppState, locale_code: &str) -> Result<Devi
         m.insert(id.clone(), DeviceState { view: view.clone(), cancel: cancel.clone(), created: Instant::now() });
     }
     let deadline = requested + StdDuration::from_secs(pair.expires_in);
-    tokio::spawn(poll_device_code(app.clone(), id, locale, serial, pair, deadline, cancel));
+    tokio::spawn(poll_device_code(app.clone(), id, locale, serial, pair, deadline, cancel, actor));
     Ok(view)
 }
 
@@ -224,6 +236,7 @@ async fn poll_device_code(
     pair: CodePair,
     deadline: Instant,
     cancel: CancellationToken,
+    actor: Actor,
 ) {
     let interval = StdDuration::from_secs(pair.polling_interval.max(1));
     let mut wait = interval;
@@ -270,7 +283,7 @@ async fn poll_device_code(
             Ok(Ok(CodePairPoll::Registered(reg))) => {
                 let result = match account_json(*reg, locale.clone(), serial.clone()).await {
                     Ok((account_id, json)) => {
-                        save_audible_account(&app, &account_id, &json).await.map_err(|e| format!("{e:#}"))
+                        save_audible_account(&app, &account_id, &json, &actor).await.map_err(|e| format!("{e:#}"))
                     }
                     Err(e) => Err(e),
                 };
@@ -361,7 +374,7 @@ pub fn validate_maplanding(url: &str, locale: &Locale) -> Result<(), ApiError> {
     Ok(())
 }
 
-pub async fn complete_external(app: &AppState, id: &str, response_url: &str) -> Result<AccountView, ApiError> {
+pub async fn complete_external(app: &AppState, id: &str, response_url: &str, actor: &Actor) -> Result<AccountView, ApiError> {
     app.logins.prune();
     let (locale, serial, verifier) = {
         let m = app.logins.external.lock().map_err(|_| ApiError::internal("login sessions unavailable"))?;
@@ -376,7 +389,7 @@ pub async fn complete_external(app: &AppState, id: &str, response_url: &str) -> 
         .await
         .map_err(|e| ApiError::provider(format!("Amazon refused the sign-in: {e}")))?;
     let (account_id, json) = account_json(reg, locale, serial).await.map_err(ApiError::internal)?;
-    let view = save_audible_account(app, &account_id, &json).await?;
+    let view = save_audible_account(app, &account_id, &json, actor).await?;
     if let Ok(mut m) = app.logins.external.lock() {
         m.remove(id);
     }

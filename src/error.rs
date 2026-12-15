@@ -108,6 +108,9 @@ impl From<sqlx::Error> for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
+        if let Some(refused) = e.downcast_ref::<crate::accounts::ClaimRefused>() {
+            return Self::new(axum::http::StatusCode::CONFLICT, "account_owned", refused.0.clone());
+        }
         Self::internal(format!("{e:#}"))
     }
 }

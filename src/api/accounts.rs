@@ -1,7 +1,7 @@
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use rust_core::api::auth::Locale;
 use rust_core::providers::{AnyProvider, ProviderId};
 use rust_core::LibationError;
@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use super::no_content;
 use crate::accounts::{self, AccountView};
+use crate::auth::Principal;
 use crate::error::{ApiError, ApiResult, JsonBody, QueryParams};
 use crate::history::{self, NewEvent};
 use crate::login::{self, DeviceCodeSession};
@@ -89,6 +90,17 @@ async fn view_or_404(app: &AppState, id: &str) -> ApiResult<AccountView> {
     accounts::get(app, id).await?.ok_or_else(|| ApiError::not_found("Account not found"))
 }
 
+/// The account, if the caller may manage it: its owner or an admin. Everyone can *see*
+/// every account (and its health); only these two can change it.
+async fn manageable(app: &AppState, principal: &Principal, id: &str) -> ApiResult<AccountView> {
+    let view = view_or_404(app, id).await?;
+    if !principal.actor().may_manage(view.owner.as_ref().map(|o| o.id)) {
+        let whose = view.owner.as_ref().map(|o| format!("{}'s", o.name)).unwrap_or_else(|| "a shared".into());
+        return Err(ApiError::forbidden(format!("This is {whose} account; only they or an admin can change it")));
+    }
+    Ok(view)
+}
+
 pub async fn get(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<AccountView>> {
     Ok(Json(view_or_404(&app, &id).await?))
 }
@@ -103,10 +115,11 @@ pub struct AccountPatch {
 
 pub async fn patch(
     State(app): State<AppState>,
+    Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     JsonBody(p): JsonBody<AccountPatch>,
 ) -> ApiResult<Json<AccountView>> {
-    view_or_404(&app, &id).await?;
+    manageable(&app, &principal, &id).await?;
     accounts::ensure_state(&app, &id).await?;
     sqlx::query(
         "UPDATE account_state SET enabled = COALESCE(?, enabled), auto_download_new = COALESCE(?, auto_download_new),
@@ -144,9 +157,11 @@ pub struct DeleteQuery {
 
 pub async fn delete(
     State(app): State<AppState>,
+    Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     QueryParams(q): QueryParams<DeleteQuery>,
 ) -> ApiResult<Response> {
+    manageable(&app, &principal, &id).await?;
     let account = accounts::load_json(&app, &id).await?.ok_or_else(|| ApiError::not_found("Account not found"))?;
     let provider = accounts::provider_of(&account)?;
     let name = account.get("account_name").and_then(Value::as_str).unwrap_or(&id).to_string();
@@ -180,22 +195,33 @@ pub async fn delete(
     // Licence pacing (cooldown, request log) is kept: it belongs to the Amazon customer,
     // so removing and re-adding the account must not forget a throttle.
     sqlx::query("DELETE FROM account_state WHERE account_id = ?").bind(&id).execute(&app.db).await?;
+    // Disconnecting drops ownership; downloaded books stay in the pool and keep their
+    // contributor (downloads.contributor_*).
+    sqlx::query("DELETE FROM account_owners WHERE account_id = ?").bind(&id).execute(&app.db).await?;
     history::record(
         &app,
-        NewEvent::new("accountRemoved", format!("Removed {} account {name}", provider.as_str())).account(&id),
+        NewEvent::new("accountRemoved", format!("Removed {} account {name}", provider.as_str())).account(&id).actor(principal.user_id()),
     )
     .await;
     Ok(no_content())
 }
 
-pub async fn sync(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
-    view_or_404(&app, &id).await?;
+pub async fn sync(
+    State(app): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    manageable(&app, &principal, &id).await?;
     crate::sync::spawn(app.clone(), id);
     Ok(StatusCode::ACCEPTED.into_response())
 }
 
-pub async fn clear_cooldown(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<AccountView>> {
-    view_or_404(&app, &id).await?;
+pub async fn clear_cooldown(
+    State(app): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<AccountView>> {
+    manageable(&app, &principal, &id).await?;
     accounts::clear_cooldown(&app, &id).await?;
     let view = view_or_404(&app, &id).await?;
     app.hub.publish("account", &view);
@@ -207,8 +233,12 @@ pub struct LocaleBody {
     locale: String,
 }
 
-pub async fn device_code_start(State(app): State<AppState>, JsonBody(b): JsonBody<LocaleBody>) -> ApiResult<Json<DeviceCodeSession>> {
-    Ok(Json(login::start_device_code(&app, &b.locale).await?))
+pub async fn device_code_start(
+    State(app): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    JsonBody(b): JsonBody<LocaleBody>,
+) -> ApiResult<Json<DeviceCodeSession>> {
+    Ok(Json(login::start_device_code(&app, &b.locale, principal.actor()).await?))
 }
 
 pub async fn device_code_get(State(app): State<AppState>, Path(session): Path<String>) -> ApiResult<Json<DeviceCodeSession>> {
@@ -246,10 +276,11 @@ pub struct ExternalComplete {
 
 pub async fn external_complete(
     State(app): State<AppState>,
+    Extension(principal): Extension<Principal>,
     Path(session): Path<String>,
     JsonBody(b): JsonBody<ExternalComplete>,
 ) -> ApiResult<Json<AccountView>> {
-    Ok(Json(login::complete_external(&app, &session, &b.response_url).await?))
+    Ok(Json(login::complete_external(&app, &session, &b.response_url, &principal.actor()).await?))
 }
 
 #[derive(Deserialize)]
@@ -260,7 +291,11 @@ pub struct CredentialLogin {
 }
 
 /// Email + password sign-in for DRM-free stores — the server's `CredentialLoginScreen`.
-pub async fn credentials(State(app): State<AppState>, JsonBody(b): JsonBody<CredentialLogin>) -> ApiResult<Json<AccountView>> {
+pub async fn credentials(
+    State(app): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    JsonBody(b): JsonBody<CredentialLogin>,
+) -> ApiResult<Json<AccountView>> {
     let provider = match b.provider.as_str() {
         "librofm" => ProviderId::Librofm,
         "chirp" => ProviderId::Chirp,
@@ -298,5 +333,5 @@ pub async fn credentials(State(app): State<AppState>, JsonBody(b): JsonBody<Cred
         "provider": provider.as_str(),
         "identity": creds,
     });
-    Ok(Json(accounts::add(&app, &account_id, &account).await?))
+    Ok(Json(accounts::add(&app, &account_id, &account, &principal.actor()).await?))
 }

@@ -480,6 +480,9 @@ pub enum EnqueueError {
     PlusExcluded,
     /// The owning Audible account is cooling down and the request wasn't forced.
     Cooldown(DateTime<Utc>),
+    /// Forcing past a cooldown on someone else's account (multi-user): the throttle
+    /// risk is the owner's to take.
+    ForceNotOwn,
     Db(sqlx::Error),
 }
 
@@ -500,6 +503,7 @@ impl EnqueueError {
             EnqueueError::Backoff(_) => "backoff".into(),
             EnqueueError::PlusExcluded => "plus_excluded".into(),
             EnqueueError::Cooldown(_) => "account_cooldown".into(),
+            EnqueueError::ForceNotOwn => "force_not_own".into(),
             EnqueueError::Db(_) => "internal".into(),
         }
     }
@@ -511,13 +515,50 @@ struct OwnerRow {
     cooldown_until: Option<String>,
     auth_status: String,
     enabled: bool,
+    owner_user_id: Option<i64>,
 }
 
 /// Queue `book_id`. Manual requests also cover downloaded, skipped and backed-off
 /// books; an existing queued item is upgraded to the higher priority instead of
 /// duplicated, and a failed one is reset.
 pub async fn enqueue(app: &App, book_id: &str, priority: Priority, force: bool) -> Result<QueueRow, EnqueueError> {
+    enqueue_for(app, book_id, priority, force, None).await
+}
+
+/// [`enqueue`] on behalf of a person (multi-user): among the accounts that own the book,
+/// theirs is preferred, so one member's manual download spends their own licence budget
+/// when they can; and they may force past a cooldown only on their own account.
+pub async fn enqueue_as(
+    app: &App,
+    book_id: &str,
+    priority: Priority,
+    force: bool,
+    actor: crate::auth::Actor,
+) -> Result<QueueRow, EnqueueError> {
+    enqueue_inner(app, book_id, priority, force, Some(actor)).await
+}
+
+/// [`enqueue_as`] for a non-admin user id (a member's device).
+pub async fn enqueue_for(
+    app: &App,
+    book_id: &str,
+    priority: Priority,
+    force: bool,
+    user_id: Option<i64>,
+) -> Result<QueueRow, EnqueueError> {
+    let actor = user_id.map(|id| crate::auth::Actor { user_id: Some(id), admin: false });
+    enqueue_inner(app, book_id, priority, force, actor).await
+}
+
+async fn enqueue_inner(
+    app: &App,
+    book_id: &str,
+    priority: Priority,
+    force: bool,
+    actor: Option<crate::auth::Actor>,
+) -> Result<QueueRow, EnqueueError> {
     let pool = &app.db;
+    let me = actor.and_then(|a| a.user_id);
     let now = time::now();
     let book: Option<(String, String, bool)> = sqlx::query_as(
         "SELECT title, COALESCE(source, 'audible'), is_ayce = 1 FROM core.Books WHERE audible_product_id = ?",
@@ -559,12 +600,13 @@ pub async fn enqueue(app: &App, book_id: &str, priority: Priority, force: bool) 
     // Pick the owning account: signed in, enabled and not cooling down, if possible.
     let owners: Vec<OwnerRow> = sqlx::query_as(
         "SELECT a.account_id, p.cooldown_until, COALESCE(s.auth_status, 'unknown') AS auth_status,
-                COALESCE(s.enabled, 1) AS enabled
+                COALESCE(s.enabled, 1) AS enabled, o.user_id AS owner_user_id
          FROM core.BookAccounts ba
          JOIN core.Books b ON b.book_id = ba.book_id
          JOIN core.Accounts a ON a.account_id = ba.account
          LEFT JOIN account_state s ON s.account_id = a.account_id
          LEFT JOIN licence_pacing p ON p.pacing_key = s.pacing_key
+         LEFT JOIN account_owners o ON o.account_id = a.account_id
          WHERE b.audible_product_id = ? AND ba.is_deleted = 0
            AND COALESCE(a.provider, 'audible') = COALESCE(b.source, 'audible')
          ORDER BY a.account_id",
@@ -580,10 +622,16 @@ pub async fn enqueue(app: &App, book_id: &str, priority: Priority, force: bool) 
     };
     let Some(owner) = owners
         .iter()
-        .min_by_key(|o| (o.auth_status == "expired", cooling(o).is_some(), !o.enabled))
+        .min_by_key(|o| {
+            let not_mine = me.is_some() && o.owner_user_id != me;
+            (o.auth_status == "expired", not_mine, cooling(o).is_some(), !o.enabled)
+        })
     else {
         return Err(EnqueueError::NoAccount);
     };
+    if force && actor.is_some_and(|a| !a.may_manage(owner.owner_user_id)) && cooling(owner).is_some() {
+        return Err(EnqueueError::ForceNotOwn);
+    }
     if priority == Priority::Manual && !force {
         if let Some(until) = cooling(owner) {
             return Err(EnqueueError::Cooldown(until));
@@ -606,8 +654,8 @@ pub async fn enqueue(app: &App, book_id: &str, priority: Priority, force: bool) 
     }
 
     let inserted = sqlx::query(
-        "INSERT INTO queue (book_id, account_id, provider, title, authors, priority, state, force, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+        "INSERT INTO queue (book_id, account_id, provider, title, authors, priority, state, force, created_at, requested_by)
+         VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)",
     )
     .bind(book_id)
     .bind(&owner.account_id)
@@ -617,6 +665,7 @@ pub async fn enqueue(app: &App, book_id: &str, priority: Priority, force: bool) 
     .bind(priority.as_i64())
     .bind(force)
     .bind(time::fmt(now))
+    .bind(if priority == Priority::Manual { me } else { None })
     .execute(pool)
     .await;
     let id = match inserted {

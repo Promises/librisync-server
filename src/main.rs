@@ -34,6 +34,7 @@ mod sync;
 mod tailscale;
 mod template;
 mod time;
+mod users;
 mod web;
 mod zipstream;
 

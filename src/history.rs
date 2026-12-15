@@ -31,6 +31,8 @@ pub struct HistoryItem {
     pub title: Option<String>,
     pub message: String,
     pub data: Option<serde_json::Value>,
+    /// Who did it (multi-user), when a person did.
+    pub actor: Option<crate::accounts::OwnerRef>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -43,6 +45,8 @@ struct Row {
     title: Option<String>,
     message: String,
     data: Option<String>,
+    actor_user_id: Option<i64>,
+    actor_name: Option<String>,
 }
 
 impl From<Row> for HistoryItem {
@@ -56,6 +60,10 @@ impl From<Row> for HistoryItem {
             title: r.title,
             message: r.message,
             data: r.data.and_then(|d| serde_json::from_str(&d).ok()),
+            actor: match (r.actor_user_id, r.actor_name) {
+                (Some(id), Some(name)) => Some(crate::accounts::OwnerRef { id, name }),
+                _ => None,
+            },
         }
     }
 }
@@ -69,6 +77,7 @@ pub struct NewEvent {
     pub title: Option<String>,
     pub message: String,
     pub data: Option<serde_json::Value>,
+    pub actor_user_id: Option<i64>,
 }
 
 impl NewEvent {
@@ -88,13 +97,17 @@ impl NewEvent {
         self.data = Some(data);
         self
     }
+    pub fn actor(mut self, user_id: Option<i64>) -> Self {
+        self.actor_user_id = user_id;
+        self
+    }
 }
 
 pub async fn insert(pool: &SqlitePool, e: &NewEvent) -> sqlx::Result<HistoryItem> {
     let time = crate::time::now_str();
     let data = e.data.as_ref().map(|d| d.to_string());
     let id = sqlx::query(
-        "INSERT INTO history (time, event, account_id, book_id, title, message, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO history (time, event, account_id, book_id, title, message, data, actor_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&time)
     .bind(e.event)
@@ -103,9 +116,14 @@ pub async fn insert(pool: &SqlitePool, e: &NewEvent) -> sqlx::Result<HistoryItem
     .bind(&e.title)
     .bind(&e.message)
     .bind(&data)
+    .bind(e.actor_user_id)
     .execute(pool)
     .await?
     .last_insert_rowid();
+    let actor = match e.actor_user_id {
+        Some(uid) => crate::users::shown_name(pool, uid).await?.map(|name| crate::accounts::OwnerRef { id: uid, name }),
+        None => None,
+    };
     Ok(HistoryItem {
         id,
         time,
@@ -115,6 +133,7 @@ pub async fn insert(pool: &SqlitePool, e: &NewEvent) -> sqlx::Result<HistoryItem
         title: e.title.clone(),
         message: e.message.clone(),
         data: e.data.clone(),
+        actor,
     })
 }
 
@@ -165,7 +184,9 @@ pub async fn list(
     let total = q.fetch_one(pool).await?;
 
     let sql = format!(
-        "SELECT id, time, event, account_id, book_id, title, message, data FROM history{filter} ORDER BY time DESC, id DESC LIMIT ? OFFSET ?"
+        "SELECT h.id, h.time, h.event, h.account_id, h.book_id, h.title, h.message, h.data, h.actor_user_id,
+                COALESCE(NULLIF(TRIM(u.display_name), ''), u.username) AS actor_name
+         FROM history h LEFT JOIN users u ON u.id = h.actor_user_id{filter} ORDER BY h.time DESC, h.id DESC LIMIT ? OFFSET ?"
     );
     let mut q = sqlx::query_as::<_, Row>(&sql);
     if !events.is_empty() {

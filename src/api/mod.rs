@@ -12,10 +12,13 @@ mod files;
 mod librivox;
 #[cfg(test)]
 mod librivox_tests;
+#[cfg(test)]
+mod multi_user_tests;
 mod notifications;
 mod queue;
-mod settings;
+pub(crate) mod settings;
 mod system;
+mod users;
 
 use std::any::Any;
 use std::convert::Infallible;
@@ -54,6 +57,15 @@ pub fn router(app: AppState) -> Router {
         .route("/auth/login", post(auth_routes::login))
         .route("/auth/logout", post(auth_routes::logout))
         .route("/auth/password", post(auth_routes::password))
+        .route("/auth/profile", axum::routing::patch(auth_routes::profile))
+        .route("/auth/invite/check", post(auth_routes::invite_check))
+        .route("/auth/invite/accept", post(auth_routes::invite_accept))
+        // Users and invites (multi-user)
+        .route("/users", get(users::list))
+        .route("/users/{id}", axum::routing::patch(users::patch).delete(users::delete))
+        .route("/users/{id}/reset-link", post(users::reset_link))
+        .route("/invites", get(users::list_invites).post(users::create_invite))
+        .route("/invites/{id}", axum::routing::delete(users::revoke_invite))
         // Providers and accounts
         .route("/providers", get(accounts::providers))
         .route("/accounts", get(accounts::list))

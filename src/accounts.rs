@@ -49,6 +49,16 @@ pub struct AccountView {
     pub daily_licence_cap: Option<u32>,
     pub auth_status: String,
     pub syncing: bool,
+    /// Who connected it (multi-user); `null` = communal (the LibriVox shelf) or admin-managed.
+    pub owner: Option<OwnerRef>,
+}
+
+/// A user, as shown next to what they own or contributed.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerRef {
+    pub id: i64,
+    pub name: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -73,6 +83,8 @@ struct ViewRow {
     book_count: i64,
     downloaded_count: i64,
     licences: i64,
+    owner_id: Option<i64>,
+    owner_name: Option<String>,
 }
 
 const VIEW_SQL: &str = "
@@ -92,10 +104,14 @@ SELECT a.account_id,
           JOIN core.Books b ON b.book_id = ba.book_id
           JOIN downloads d ON d.book_id = b.audible_product_id
          WHERE ba.account = a.account_id AND ba.is_deleted = 0) AS downloaded_count,
-       (SELECT COUNT(*) FROM licence_requests l WHERE l.pacing_key = s.pacing_key AND l.time > ?) AS licences
+       (SELECT COUNT(*) FROM licence_requests l WHERE l.pacing_key = s.pacing_key AND l.time > ?) AS licences,
+       o.user_id AS owner_id,
+       COALESCE(NULLIF(TRIM(u.display_name), ''), u.username) AS owner_name
 FROM core.Accounts a
 LEFT JOIN account_state s ON s.account_id = a.account_id
-LEFT JOIN licence_pacing p ON p.pacing_key = s.pacing_key";
+LEFT JOIN licence_pacing p ON p.pacing_key = s.pacing_key
+LEFT JOIN account_owners o ON o.account_id = a.account_id
+LEFT JOIN users u ON u.id = o.user_id";
 
 fn to_view(r: ViewRow, cap: u32, now: DateTime<Utc>, syncing: bool) -> AccountView {
     let audible = r.provider == "audible";
@@ -129,6 +145,10 @@ fn to_view(r: ViewRow, cap: u32, now: DateTime<Utc>, syncing: bool) -> AccountVi
         auth_status: r.auth_status,
         provider: r.provider,
         syncing,
+        owner: match (r.owner_id, r.owner_name) {
+            (Some(id), Some(name)) => Some(OwnerRef { id, name }),
+            _ => None,
+        },
     }
 }
 
@@ -391,13 +411,72 @@ pub async fn clear_cooldown(app: &App, id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The user who owns a store account; `None` when communal or unowned.
+pub async fn owner_of(pool: &SqlitePool, account_id: &str) -> sqlx::Result<Option<i64>> {
+    Ok(sqlx::query_scalar::<_, Option<i64>>("SELECT user_id FROM account_owners WHERE account_id = ?")
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten())
+}
+
+/// Signing in to a store account someone else already connected (multi-user). Refused
+/// rather than silently taking the account (and its tokens) over.
+#[derive(Debug)]
+pub struct ClaimRefused(pub String);
+
+impl std::fmt::Display for ClaimRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ClaimRefused {}
+
+/// May `actor` save credentials for `account_id`? A new account is theirs; an existing one
+/// only for its owner or an admin (re-signing in keeps the original owner).
+pub async fn check_claim(app: &App, account_id: &str, actor: &crate::auth::Actor) -> anyhow::Result<()> {
+    let exists = rust_core::storage::accounts::get_account(app.core.pool(), account_id).await?.is_some();
+    if !exists {
+        return Ok(());
+    }
+    let owner = owner_of(&app.db, account_id).await?;
+    if actor.may_manage(owner) || owner.is_none() && actor.user_id.is_some() {
+        return Ok(());
+    }
+    let name = match owner {
+        Some(id) => crate::users::shown_name(&app.db, id).await?.unwrap_or_else(|| "someone else".into()),
+        None => "someone else".into(),
+    };
+    Err(ClaimRefused(format!(
+        "This store account is already connected to LibriSync by {name}. Ask them (or an admin) to re-sign it in."
+    ))
+    .into())
+}
+
 /// Save a freshly signed-in (or re-signed-in) account and start its first sync.
-pub async fn add(app: &crate::state::AppState, account_id: &str, account_json: &serde_json::Value) -> anyhow::Result<AccountView> {
+pub async fn add(
+    app: &crate::state::AppState,
+    account_id: &str,
+    account_json: &serde_json::Value,
+    actor: &crate::auth::Actor,
+) -> anyhow::Result<AccountView> {
+    check_claim(app, account_id, actor).await?;
     let existed = rust_core::storage::accounts::get_account(app.core.pool(), account_id)
         .await?
         .is_some();
     let json = serde_json::to_string(account_json)?;
     rust_core::storage::accounts::save_account(app.core.pool(), account_id, &json).await?;
+    // The first person to connect an account owns it; re-signing in keeps that owner.
+    sqlx::query(
+        "INSERT INTO account_owners (account_id, user_id, created_at) VALUES (?, ?, ?)
+         ON CONFLICT(account_id) DO UPDATE SET user_id = COALESCE(account_owners.user_id, excluded.user_id)",
+    )
+    .bind(account_id)
+    .bind(actor.user_id)
+    .bind(time::now_str())
+    .execute(&app.db)
+    .await?;
     ensure_state(app, account_id).await?;
     set_auth_status(app, account_id, "ok").await?;
 
@@ -449,6 +528,8 @@ mod tests {
             book_count: 3,
             downloaded_count: 1,
             licences: 4,
+            owner_id: None,
+            owner_name: None,
         }
     }
 

@@ -38,6 +38,8 @@ pub struct DeviceView {
     pub platform: String,
     pub created_at: String,
     pub last_seen: Option<String>,
+    /// The user who paired it (multi-user); `None` for devices from before.
+    pub user_id: Option<i64>,
 }
 
 /// `BookView.wantedBy` entries.
@@ -76,7 +78,7 @@ pub fn normalize_code(code: &str) -> String {
 
 /// Issue a pairing code; returns the code and its expiry. Expired and used codes are
 /// pruned on the way.
-pub async fn create_pairing_code(pool: &SqlitePool) -> sqlx::Result<(String, String)> {
+pub async fn create_pairing_code(pool: &SqlitePool, user_id: Option<i64>) -> sqlx::Result<(String, String)> {
     let now = time::now();
     sqlx::query("DELETE FROM pairing_codes WHERE used = 1 OR expires_at <= ?")
         .bind(time::fmt(now))
@@ -84,28 +86,28 @@ pub async fn create_pairing_code(pool: &SqlitePool) -> sqlx::Result<(String, Str
         .await?;
     let code = new_code();
     let expires = time::fmt(now + Duration::minutes(CODE_MINUTES));
-    sqlx::query("INSERT INTO pairing_codes (code_hash, created_at, expires_at) VALUES (?, ?, ?)")
+    sqlx::query("INSERT INTO pairing_codes (code_hash, created_at, expires_at, user_id) VALUES (?, ?, ?, ?)")
         .bind(sha256_hex(&code))
         .bind(time::fmt(now))
         .bind(&expires)
+        .bind(user_id)
         .execute(pool)
         .await?;
     Ok((code, expires))
 }
 
-/// Spend a pairing code. True once per valid, unexpired code; the update is the check,
-/// so two phones racing with one code can't both succeed.
-pub async fn consume_code(pool: &SqlitePool, code: &str) -> sqlx::Result<bool> {
+/// Spend a pairing code. `Some(issuing user)` once per valid, unexpired code; the update
+/// is the check, so two phones racing with one code can't both succeed.
+pub async fn consume_code(pool: &SqlitePool, code: &str) -> sqlx::Result<Option<Option<i64>>> {
     let normalized = normalize_code(code);
     if normalized.len() != CODE_LEN {
-        return Ok(false);
+        return Ok(None);
     }
-    let done = sqlx::query("UPDATE pairing_codes SET used = 1 WHERE code_hash = ? AND used = 0 AND expires_at > ?")
+    sqlx::query_scalar("UPDATE pairing_codes SET used = 1 WHERE code_hash = ? AND used = 0 AND expires_at > ? RETURNING user_id")
         .bind(sha256_hex(&normalized))
         .bind(time::now_str())
-        .execute(pool)
-        .await?;
-    Ok(done.rows_affected() == 1)
+        .fetch_optional(pool)
+        .await
 }
 
 /// Pairing with the API key is refused once this many devices are paired (not revoked).
@@ -119,6 +121,7 @@ pub async fn create_device(
     name: &str,
     platform: &str,
     cap: Option<i64>,
+    user_id: Option<i64>,
 ) -> sqlx::Result<Option<(DeviceView, String)>> {
     let token = new_token();
     let device = DeviceView {
@@ -127,16 +130,18 @@ pub async fn create_device(
         platform: platform.to_string(),
         created_at: time::now_str(),
         last_seen: None,
+        user_id,
     };
     let done = sqlx::query(
-        "INSERT INTO devices (id, name, platform, token_hash, created_at)
-         SELECT ?, ?, ?, ?, ? WHERE ? IS NULL OR (SELECT COUNT(*) FROM devices WHERE revoked = 0) < ?",
+        "INSERT INTO devices (id, name, platform, token_hash, created_at, user_id)
+         SELECT ?, ?, ?, ?, ?, ? WHERE ? IS NULL OR (SELECT COUNT(*) FROM devices WHERE revoked = 0) < ?",
     )
     .bind(&device.id)
     .bind(&device.name)
     .bind(&device.platform)
     .bind(sha256_hex(&token))
     .bind(&device.created_at)
+    .bind(user_id)
     .bind(cap)
     .bind(cap)
     .execute(pool)
@@ -171,7 +176,7 @@ pub async fn token_state(pool: &SqlitePool, token: &str) -> sqlx::Result<TokenSt
 
 /// The live (not revoked) device a bearer token belongs to.
 pub async fn by_token(pool: &SqlitePool, token: &str) -> sqlx::Result<Option<DeviceView>> {
-    sqlx::query_as("SELECT id, name, platform, created_at, last_seen FROM devices WHERE token_hash = ? AND revoked = 0")
+    sqlx::query_as("SELECT id, name, platform, created_at, last_seen, user_id FROM devices WHERE token_hash = ? AND revoked = 0")
         .bind(sha256_hex(token))
         .fetch_optional(pool)
         .await
@@ -202,7 +207,7 @@ pub async fn touch(pool: &SqlitePool, device: &mut DeviceView) {
 
 pub async fn list(pool: &SqlitePool) -> sqlx::Result<Vec<DeviceView>> {
     sqlx::query_as(
-        "SELECT id, name, platform, created_at, last_seen FROM devices WHERE revoked = 0 ORDER BY created_at, id",
+        "SELECT id, name, platform, created_at, last_seen, user_id FROM devices WHERE revoked = 0 ORDER BY created_at, id",
     )
     .fetch_all(pool)
     .await

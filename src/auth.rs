@@ -1,4 +1,4 @@
-//! Authentication: the single admin user (argon2), cookie sessions, and the API key.
+//! Authentication: web UI users (argon2; admins and members), cookie sessions, and the API key.
 //!
 //! Every `/api/*` route except the anonymous ones below needs a session cookie, the API
 //! key (`X-Api-Key` header or `?apikey=` query) or a paired device's token
@@ -35,7 +35,50 @@ pub const MIN_PASSWORD: usize = 8;
 
 /// `devices/pair` authenticates itself: the pairing code (or the API key) is the
 /// credential, and every attempt is rate-limited there.
-const ANONYMOUS: &[&str] = &["/api/v1/auth/state", "/api/v1/auth/setup", "/api/v1/auth/login", "/api/v1/devices/pair"];
+const ANONYMOUS: &[&str] = &[
+    "/api/v1/auth/state",
+    "/api/v1/auth/setup",
+    "/api/v1/auth/login",
+    "/api/v1/devices/pair",
+    // Multi-user: an invite or reset link is the credential (rate-limited there).
+    "/api/v1/auth/invite/check",
+    "/api/v1/auth/invite/accept",
+];
+
+/// A web UI user's role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Admin,
+    Member,
+}
+
+impl Role {
+    pub fn parse(s: &str) -> Role {
+        if s == "admin" { Role::Admin } else { Role::Member }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Admin => "admin",
+            Role::Member => "member",
+        }
+    }
+}
+
+/// Who did something, for ownership checks deep inside the server.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Actor {
+    /// The person; `None` for the API key.
+    pub user_id: Option<i64>,
+    pub admin: bool,
+}
+
+impl Actor {
+    /// May this actor manage something owned by `owner` (`None` = communal)?
+    pub fn may_manage(&self, owner: Option<i64>) -> bool {
+        self.admin || (owner.is_some() && owner == self.user_id)
+    }
+}
 
 /// Who is calling, attached to authenticated requests.
 #[derive(Debug, Clone)]
@@ -44,16 +87,32 @@ pub struct Principal {
     pub user: Option<(i64, String)>,
     /// The paired device, when authenticated by its bearer token.
     pub device: Option<DeviceView>,
+    /// The session user's role; for a device, its owner's; the API key is admin.
+    pub role: Role,
 }
 
 impl Principal {
     fn api_key() -> Self {
-        Self { user: None, device: None }
+        Self { user: None, device: None, role: Role::Admin }
     }
 
-    /// The admin: a session or the API key, not a device.
+    /// The admin: an admin's session or the API key, not a device.
     pub fn is_admin(&self) -> bool {
-        self.device.is_none()
+        self.device.is_none() && self.role == Role::Admin
+    }
+
+    /// The person behind the request: the session's user, or the device's owner.
+    pub fn user_id(&self) -> Option<i64> {
+        self.user.as_ref().map(|(id, _)| *id).or_else(|| self.device.as_ref().and_then(|d| d.user_id))
+    }
+
+    pub fn actor(&self) -> Actor {
+        Actor { user_id: self.user_id(), admin: self.role == Role::Admin }
+    }
+
+    /// A member's session (not a device, not the API key).
+    pub fn is_member(&self) -> bool {
+        self.device.is_none() && self.role == Role::Member
     }
 }
 
@@ -116,14 +175,8 @@ pub async fn user_count(pool: &SqlitePool) -> sqlx::Result<i64> {
     sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(pool).await
 }
 
-pub async fn first_user(pool: &SqlitePool) -> sqlx::Result<Option<(i64, String, String)>> {
-    sqlx::query_as("SELECT id, username, password_hash FROM users ORDER BY id LIMIT 1")
-        .fetch_optional(pool)
-        .await
-}
-
 pub async fn find_user(pool: &SqlitePool, username: &str) -> sqlx::Result<Option<(i64, String, String)>> {
-    sqlx::query_as("SELECT id, username, password_hash FROM users WHERE username = ?")
+    sqlx::query_as("SELECT id, username, password_hash FROM users WHERE username = ? AND disabled = 0")
         .bind(username)
         .fetch_optional(pool)
         .await
@@ -141,15 +194,21 @@ pub fn check_new_password(password: &str) -> Result<(), ApiError> {
 pub async fn create_first_user(pool: &SqlitePool, username: &str, password: &str) -> anyhow::Result<Option<i64>> {
     let hash = hash_password_limited(password).await?;
     let id = sqlx::query(
-        "INSERT INTO users (username, password_hash, created_at)
-         SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM users)",
+        "INSERT INTO users (username, password_hash, created_at, role)
+         SELECT ?, ?, ?, 'admin' WHERE NOT EXISTS (SELECT 1 FROM users)",
     )
     .bind(username)
     .bind(hash)
     .bind(time::now_str())
     .execute(pool)
     .await?;
-    Ok((id.rows_affected() == 1).then(|| id.last_insert_rowid()))
+    if id.rows_affected() != 1 {
+        return Ok(None);
+    }
+    let user_id = id.last_insert_rowid();
+    // Accounts connected before anyone signed up (or from an older install) are the admin's.
+    crate::users::claim_unowned_accounts(pool, user_id).await?;
+    Ok(Some(user_id))
 }
 
 pub async fn set_password(pool: &SqlitePool, user_id: i64, password: &str) -> anyhow::Result<()> {
@@ -183,10 +242,10 @@ pub async fn create_session(pool: &SqlitePool, user_id: i64) -> sqlx::Result<Str
     Ok(token)
 }
 
-pub async fn session_user(pool: &SqlitePool, token: &str) -> sqlx::Result<Option<(i64, String)>> {
+pub async fn session_user(pool: &SqlitePool, token: &str) -> sqlx::Result<Option<(i64, String, String)>> {
     sqlx::query_as(
-        "SELECT u.id, u.username FROM sessions s JOIN users u ON u.id = s.user_id
-         WHERE s.token_hash = ? AND s.expires_at > ?",
+        "SELECT u.id, u.username, u.role FROM sessions s JOIN users u ON u.id = s.user_id
+         WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0",
     )
     .bind(token_hash(token))
     .bind(time::now_str())
@@ -338,7 +397,23 @@ pub async fn authenticate(app: &AppState, headers: &HeaderMap, uri: &Uri, client
         return match devices::token_state(&app.db, &token).await {
             Ok(devices::TokenState::Live(mut device)) => {
                 devices::touch(&app.db, &mut device).await;
-                Auth::Ok(Principal { user: None, device: Some(device) })
+                // A device acts for its owner: a disabled owner's phones stop working.
+                let owner: Option<(String, i64)> = match device.user_id {
+                    Some(uid) => sqlx::query_as("SELECT role, disabled FROM users WHERE id = ?")
+                        .bind(uid)
+                        .fetch_optional(&app.db)
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
+                let role = match owner {
+                    Some((_, disabled)) if disabled != 0 => return Auth::Revoked,
+                    Some((role, _)) => Role::parse(&role),
+                    // Paired before multi-user (or its owner was deleted): admin-managed.
+                    None => Role::Admin,
+                };
+                Auth::Ok(Principal { user: None, device: Some(device), role })
             }
             Ok(devices::TokenState::Revoked) => {
                 tracing::debug!("Revoked device token from {}", client.ip_str());
@@ -357,7 +432,7 @@ pub async fn authenticate(app: &AppState, headers: &HeaderMap, uri: &Uri, client
     }
     let Some(token) = cookie_token(headers) else { return Auth::Anonymous };
     match session_user(&app.db, &token).await {
-        Ok(Some(user)) => Auth::Ok(Principal { user: Some(user), device: None }),
+        Ok(Some((id, name, role))) => Auth::Ok(Principal { user: Some((id, name)), device: None, role: Role::parse(&role) }),
         Ok(None) => Auth::Anonymous,
         Err(e) => {
             tracing::error!("Session lookup failed: {e}");
@@ -427,6 +502,39 @@ pub fn device_may(method: &Method, path: &str) -> bool {
     }
 }
 
+/// May a member's session make this request (`path` relative to the URL base)? An
+/// allow-list like [`device_may`]: browsing the shared pool, queueing downloads, their own
+/// store accounts (ownership is checked in the handlers), the LibriVox shelf, their own
+/// devices, their profile and password. Not: settings changes, users and invites,
+/// notifications, logs, tasks, queue edits, skip/forget.
+pub fn member_may(method: &Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1") else { return true };
+    let read = matches!(*method, Method::GET | Method::HEAD);
+    let post = *method == Method::POST;
+    let segs: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
+    match segs.as_slice() {
+        ["system", "status"] | ["health"] | ["events"] | ["providers"] | ["queue"] | ["history"] | ["wanted"]
+        | ["books"] | ["accounts"] | ["settings"] | ["devices"] | ["users"] | ["librivox", "search"] => read,
+        ["books", "download"] => post,
+        ["books", _, "download"] => post,
+        ["books", _] | ["books", _, "cover" | "files" | "archive.zip" | "device-plan"] | ["books", _, "files", _] => read,
+        ["accounts", _] => read || matches!(*method, Method::PATCH | Method::DELETE),
+        ["accounts", _, "sync" | "clear-cooldown"] => post,
+        ["login", "audible", "device-code"] | ["login", "audible", "external"] | ["login", "credentials"]
+        | ["login", "librivox"] => post,
+        ["login", "audible", "device-code", _] => read || *method == Method::DELETE,
+        ["login", "audible", "external", _] => post,
+        ["librivox", "books"] => post,
+        ["auth", "logout" | "password"] => post,
+        ["auth", "profile"] => *method == Method::PATCH,
+        ["devices", "pairing"] => post,
+        ["devices", "pairing", "qr"] => read,
+        // Handlers check it is the member's own device.
+        ["devices", id] => *method == Method::DELETE && *id != "me",
+        _ => false,
+    }
+}
+
 /// Is this caller held to [`lockdown_may`] and the demo limits in the handlers: the
 /// server is locked down and the caller is not a signed-in admin (the API key or a device).
 pub fn restricted(app: &AppState, principal: &Principal) -> bool {
@@ -488,6 +596,9 @@ pub async fn require_auth(State(app): State<AppState>, mut req: Request, next: N
             }
             if principal.device.is_some() && !device_may(req.method(), &path) {
                 return ApiError::forbidden("A paired device can't do this; use the web interface").into_response();
+            }
+            if principal.is_member() && !member_may(req.method(), &path) {
+                return ApiError::forbidden("Only an administrator can do this").into_response();
             }
             if restricted(&app, &principal) && !lockdown_may(req.method(), &path) {
                 return locked_down(

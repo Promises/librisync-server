@@ -44,6 +44,28 @@ pub struct BookView {
     pub backoff_until: Option<String>,
     /// Paired devices waiting for this book ("server + phone").
     pub wanted_by: Vec<WantedBy>,
+    /// Multi-user: the people whose connected accounts own this book.
+    pub owners: Vec<BookOwner>,
+    /// Multi-user: whose library the downloaded copy came from (kept after they disconnect).
+    pub contributor: Option<Contributor>,
+}
+
+/// `BookView.owners` entries: an owning account and the person who connected it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookOwner {
+    pub account_id: String,
+    pub account_name: String,
+    pub provider: String,
+    pub user_id: Option<i64>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Contributor {
+    pub user_id: Option<i64>,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +104,8 @@ pub struct BookQuery {
     pub search: Option<String>,
     pub provider: Option<String>,
     pub account: Option<String>,
+    /// Multi-user: books owned by an account this user connected.
+    pub owner: Option<i64>,
     pub statuses: Vec<String>,
     pub sort: Sort,
     pub desc: bool,
@@ -102,6 +126,7 @@ impl Default for BookQuery {
             search: None,
             provider: None,
             account: None,
+            owner: None,
             statuses: Vec::new(),
             sort: Sort::Added,
             desc: true,
@@ -133,6 +158,8 @@ struct Row {
     backoff_until: Option<String>,
     status: String,
     plus_catalog: bool,
+    contributor_user_id: Option<i64>,
+    contributor_name: Option<String>,
 }
 
 /// Escape `%`, `_` and `\` for a `LIKE ... ESCAPE '\'` pattern.
@@ -160,7 +187,7 @@ fn base_sql(q: &BookQuery, now: &str, binds: &mut Vec<Bind>) -> String {
                 b.title, b.subtitle, b.length_in_minutes, b.date_published, b.created_at,
                 COALESCE(b.picture_large, b.picture_id) AS cover,
                 (SELECT MIN(ba.date_added) FROM core.BookAccounts ba WHERE ba.book_id = b.book_id AND ba.is_deleted = 0) AS purchase_date,
-                d.output_path, d.format, d.downloaded_at,
+                d.output_path, d.format, d.downloaded_at, d.contributor_user_id, d.contributor_name,
                 q.error AS qerror,
                 CASE WHEN tb.until > ?1 THEN tb.until END AS backoff_until,
                 CASE WHEN d.book_id IS NOT NULL THEN 'downloaded'
@@ -207,6 +234,14 @@ fn base_sql(q: &BookQuery, now: &str, binds: &mut Vec<Bind>) -> String {
         binds.push(Bind::Text(a.clone()));
         sql.push_str(&format!(
             " AND EXISTS (SELECT 1 FROM core.BookAccounts ba WHERE ba.book_id = b.book_id AND ba.is_deleted = 0 AND ba.account = ?{})",
+            binds.len()
+        ));
+    }
+    if let Some(owner) = q.owner {
+        binds.push(Bind::Int(owner));
+        sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM core.BookAccounts ba JOIN account_owners o ON o.account_id = ba.account
+                          WHERE ba.book_id = b.book_id AND ba.is_deleted = 0 AND o.user_id = ?{})",
             binds.len()
         ));
     }
@@ -294,6 +329,7 @@ struct Relations {
     publisher: Option<String>,
     series: Option<(String, Option<String>)>,
     accounts: Vec<String>,
+    owners: Vec<BookOwner>,
 }
 
 /// Authors, narrators, series and owning accounts for a set of books, in four queries.
@@ -339,16 +375,22 @@ async fn relations(pool: &SqlitePool, ids: &[i64]) -> sqlx::Result<HashMap<i64, 
         }
     }
 
-    let owners: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT ba.book_id, ba.account FROM core.BookAccounts ba
+    type OwnerRow = (i64, String, String, String, Option<i64>, Option<String>);
+    let owners: Vec<OwnerRow> = sqlx::query_as(
+        "SELECT ba.book_id, ba.account, a.account_name, COALESCE(a.provider, 'audible'), o.user_id,
+                COALESCE(NULLIF(TRIM(u.display_name), ''), u.username)
+         FROM core.BookAccounts ba
          JOIN core.Accounts a ON a.account_id = ba.account
+         LEFT JOIN account_owners o ON o.account_id = ba.account
+         LEFT JOIN users u ON u.id = o.user_id
          WHERE ba.is_deleted = 0 AND ba.book_id IN (SELECT value FROM json_each(?)) ORDER BY ba.book_id, ba.account",
     )
     .bind(&ids_json)
     .fetch_all(pool)
     .await?;
-    for (bid, account) in owners {
+    for (bid, account, account_name, provider, user_id, name) in owners {
         if let Some(r) = map.get_mut(&bid) {
+            r.owners.push(BookOwner { account_id: account.clone(), account_name, provider, user_id, name });
             r.accounts.push(account);
         }
     }
@@ -393,6 +435,8 @@ async fn hydrate(pool: &SqlitePool, rows: Vec<Row>) -> sqlx::Result<Vec<BookView
                 last_error: if show_error { r.qerror } else { None },
                 backoff_until: r.backoff_until,
                 wanted_by,
+                owners: rels.owners,
+                contributor: r.contributor_name.map(|name| Contributor { user_id: r.contributor_user_id, name }),
             }
         })
         .collect())

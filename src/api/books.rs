@@ -22,6 +22,8 @@ pub struct ListQuery {
     search: Option<String>,
     provider: Option<String>,
     account: Option<String>,
+    /// Multi-user: books owned by this user id (`me` for the caller).
+    owner: Option<String>,
     status: Option<String>,
     sort: Option<String>,
     dir: Option<String>,
@@ -29,7 +31,12 @@ pub struct ListQuery {
     page_size: Option<i64>,
 }
 
-fn book_query(app: &AppState, q: ListQuery) -> Result<BookQuery, ApiError> {
+fn book_query(app: &AppState, principal: &Principal, q: ListQuery) -> Result<BookQuery, ApiError> {
+    let owner = match q.owner.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some("me") => Some(principal.user_id().unwrap_or(-1)),
+        Some(id) => Some(id.parse::<i64>().map_err(|_| ApiError::invalid_field("owner", "must be a user id or me"))?),
+    };
     let (page, page_size) = Paging { page: q.page, page_size: q.page_size }.resolve()?;
     let statuses = comma_list(q.status.as_deref());
     if let Some(bad) = statuses.iter().find(|s| !STATUSES.contains(&s.as_str())) {
@@ -54,6 +61,7 @@ fn book_query(app: &AppState, q: ListQuery) -> Result<BookQuery, ApiError> {
         search: q.search.filter(|s| !s.trim().is_empty()),
         provider: q.provider,
         account: q.account.filter(|a| !a.is_empty()),
+        owner,
         statuses,
         sort,
         desc,
@@ -86,7 +94,7 @@ pub async fn list(
     Extension(principal): Extension<Principal>,
     QueryParams(q): QueryParams<ListQuery>,
 ) -> ApiResult<Json<Page<BookView>>> {
-    let q = book_query(&app, q)?;
+    let q = book_query(&app, &principal, q)?;
     let (total, mut items) = books::list(&app.db, &q).await?;
     hide_other_devices(&app, &principal, &mut items);
     Ok(Json(Page { total, page: q.page, page_size: q.page_size, items }))
@@ -106,7 +114,7 @@ pub async fn wanted(
     QueryParams(mut q): QueryParams<ListQuery>,
 ) -> ApiResult<Json<WantedPage>> {
     q.status = Some("wanted".into());
-    let q = book_query(&app, q)?;
+    let q = book_query(&app, &principal, q)?;
     let (total, mut items) = books::list(&app.db, &q).await?;
     hide_other_devices(&app, &principal, &mut items);
     let estimate = backfill::estimate(&app).await?;
@@ -157,6 +165,9 @@ pub(super) fn enqueue_error(e: EnqueueError) -> ApiError {
         EnqueueError::Skipped => ApiError::conflict("The book is skipped"),
         EnqueueError::Backoff(until) => ApiError::conflict(format!("Licence backoff until {}", time::local_label(until))),
         EnqueueError::PlusExcluded => ApiError::conflict("Audible Plus catalogue titles are excluded from automatic downloads"),
+        EnqueueError::ForceNotOwn => {
+            ApiError::forbidden("Only the account's owner (or an admin) can force a download past its cooldown")
+        }
         EnqueueError::Db(e) => e.into(),
     }
 }
@@ -177,7 +188,7 @@ pub async fn download(
     OptionalJson(body): OptionalJson<DownloadBody>,
 ) -> ApiResult<Json<QueueItem>> {
     check_force(&app, &principal, body.force)?;
-    let row = queue::enqueue(&app, &id, Priority::Manual, body.force).await.map_err(enqueue_error)?;
+    let row = queue::enqueue_as(&app, &id, Priority::Manual, body.force, principal.actor()).await.map_err(enqueue_error)?;
     Ok(Json(queue::to_item(&row, &app.queue)))
 }
 
@@ -212,7 +223,7 @@ pub async fn download_many(
     let mut queued = 0;
     let mut skipped = Vec::new();
     for id in b.ids {
-        match queue::enqueue(&app, &id, Priority::Manual, false).await {
+        match queue::enqueue_as(&app, &id, Priority::Manual, false, principal.actor()).await {
             Ok(_) => queued += 1,
             Err(EnqueueError::Db(e)) => return Err(e.into()),
             Err(e) => skipped.push(Skipped { id, reason: e.reason() }),

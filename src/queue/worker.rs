@@ -551,6 +551,21 @@ pub async fn finish(app: &AppState, row: &QueueRow, outcome: Outcome, user_cance
             .bind(time::fmt(now))
             .execute(&mut *tx)
             .await?;
+            // Multi-user: snapshot whose library this copy came from (the downloading
+            // account's owner), so the attribution survives a disconnect.
+            sqlx::query(
+                "UPDATE downloads SET
+                    contributor_user_id = (SELECT o.user_id FROM account_owners o WHERE o.account_id = ?1),
+                    contributor_name = COALESCE(
+                        (SELECT COALESCE(NULLIF(TRIM(u.display_name), ''), u.username)
+                           FROM account_owners o JOIN users u ON u.id = o.user_id WHERE o.account_id = ?1),
+                        contributor_name)
+                 WHERE book_id = ?2",
+            )
+            .bind(&row.account_id)
+            .bind(&row.book_id)
+            .execute(&mut *tx)
+            .await?;
             let moved = sqlx::query(&format!(
                 "UPDATE queue SET state = 'completed', finished_at = ?, error = NULL, waiting_reason = NULL
                  WHERE id = ? AND state IN {ACTIVE_STATES_SQL}"
