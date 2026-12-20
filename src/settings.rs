@@ -80,6 +80,11 @@ pub struct Media {
     /// Settings saved before this existed read as on.
     #[serde(default = "enabled_by_default")]
     pub update_existing_tags: bool,
+    /// Save an Audible book's PDF supplement (companion PDF) in its folder, from the
+    /// licence its download already requested: no extra licence. Off by default;
+    /// settings saved before it existed read as off.
+    #[serde(default)]
+    pub download_supplements: bool,
 }
 
 fn enabled_by_default() -> bool {
@@ -100,6 +105,12 @@ pub struct Backfill {
     pub order: BackfillOrder,
     pub window_start: Option<String>,
     pub window_end: Option<String>,
+    /// Also fetch the missing PDF supplements of Audible books already downloaded, once
+    /// an account has no books left to back-fill. Each costs a licence request (the PDF
+    /// link is only ever in a licence), paced like any other. Needs
+    /// `media.downloadSupplements`. Off by default; missing from older settings.
+    #[serde(default)]
+    pub supplements: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -151,6 +162,7 @@ impl Default for Settings {
                 format: Format::M4b,
                 write_sidecars: true,
                 update_existing_tags: true,
+                download_supplements: false,
             },
             sync: SyncSettings { interval_hours: 24, auto_download_new: true },
             backfill: Backfill {
@@ -158,6 +170,7 @@ impl Default for Settings {
                 order: BackfillOrder::NewestFirst,
                 window_start: None,
                 window_end: None,
+                supplements: false,
             },
             audible: AudibleSettings {
                 daily_licence_cap: 20,
@@ -422,6 +435,26 @@ mod tests {
         on.audible.include_plus_catalog = true;
         let json = serde_json::to_value(&on).unwrap();
         assert_eq!(json["audible"]["includePlusCatalog"], true);
+        assert_eq!(serde_json::from_value::<Settings>(json).unwrap(), on);
+    }
+
+    /// The PDF switches default off, also for settings saved before they existed, and
+    /// round-trip under their API names.
+    #[test]
+    fn pdf_supplements_default_off_for_existing_settings() {
+        let d = Settings::default();
+        assert!(!d.media.download_supplements && !d.backfill.supplements);
+        let mut stored = serde_json::to_value(&d).unwrap();
+        stored["media"].as_object_mut().unwrap().remove("downloadSupplements");
+        stored["backfill"].as_object_mut().unwrap().remove("supplements");
+        let loaded: Settings = serde_json::from_value(stored).unwrap();
+        assert!(!loaded.media.download_supplements && !loaded.backfill.supplements);
+
+        let mut on = Settings::default();
+        on.media.download_supplements = true;
+        on.backfill.supplements = true;
+        let json = serde_json::to_value(&on).unwrap();
+        assert_eq!((&json["media"]["downloadSupplements"], &json["backfill"]["supplements"]), (&true.into(), &true.into()));
         assert_eq!(serde_json::from_value::<Settings>(json).unwrap(), on);
     }
 

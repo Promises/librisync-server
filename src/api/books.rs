@@ -121,6 +121,11 @@ pub async fn wanted(
     Ok(Json(WantedPage { page: Page { total, page: q.page, page_size: q.page_size, items }, estimate }))
 }
 
+/// `GET /supplements`: the PDF supplements of downloaded Audible books.
+pub async fn supplements(State(app): State<AppState>) -> ApiResult<Json<backfill::SupplementSummary>> {
+    Ok(Json(backfill::supplement_summary(&app).await?))
+}
+
 #[derive(Serialize)]
 pub struct BookDetail {
     #[serde(flatten)]
@@ -168,6 +173,11 @@ pub(super) fn enqueue_error(e: EnqueueError) -> ApiError {
         EnqueueError::ForceNotOwn => {
             ApiError::forbidden("Only the account's owner (or an admin) can force a download past its cooldown")
         }
+        EnqueueError::NoSupplement => ApiError::conflict("The book is not a downloaded Audible title with a PDF"),
+        EnqueueError::Busy => {
+            ApiError::conflict("This book is already in the queue, or its PDF is being fetched right now; try again in a few minutes")
+        }
+        EnqueueError::SupplementsOff => ApiError::conflict("PDF supplements are turned off"),
         EnqueueError::Db(e) => e.into(),
     }
 }

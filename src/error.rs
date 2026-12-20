@@ -39,6 +39,10 @@ impl ApiError {
     pub fn rate_limited(l: &crate::authlimit::Limited) -> Self {
         Self { retry_after: Some(l.retry_secs()), ..Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", l.message()) }
     }
+    /// `429 rate_limited` with `Retry-After`: the same request was made too recently.
+    pub fn too_soon(message: impl Into<String>, retry_secs: u64) -> Self {
+        Self { retry_after: Some(retry_secs), ..Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", message) }
+    }
     pub fn not_on_server(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, "not_on_server", message)
     }
@@ -111,13 +115,21 @@ impl From<anyhow::Error> for ApiError {
         if let Some(refused) = e.downcast_ref::<crate::accounts::ClaimRefused>() {
             return Self::new(axum::http::StatusCode::CONFLICT, "account_owned", refused.0.clone());
         }
-        Self::internal(format!("{e:#}"))
+        match e.downcast_ref::<rust_core::LibationError>() {
+            Some(core) if core.error_code() == "marketplace_claimed" => Self::conflict(core.to_string()),
+            _ => Self::internal(format!("{e:#}")),
+        }
     }
 }
 
 impl From<rust_core::LibationError> for ApiError {
     fn from(e: rust_core::LibationError) -> Self {
-        Self::internal(e.to_string())
+        match e.error_code() {
+            // Another account of the same Amazon login already syncs that marketplace:
+            // the user's choice, not a server fault.
+            "marketplace_claimed" => Self::conflict(e.to_string()),
+            _ => Self::internal(e.to_string()),
+        }
     }
 }
 

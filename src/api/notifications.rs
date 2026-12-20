@@ -20,17 +20,19 @@ pub async fn list(State(app): State<AppState>) -> ApiResult<Json<Vec<Notificatio
 pub async fn create(State(app): State<AppState>, JsonBody(mut n): JsonBody<Notification>) -> ApiResult<Json<Notification>> {
     n.id = 0;
     restore_secrets(&app, &mut n).await?;
-    notify::validate(&mut n)?;
+    notify::validate(&mut n, None)?;
     let id = notify::insert(&app.db, &n).await?;
     let saved = notify::get(&app.db, id).await?.ok_or_else(|| ApiError::internal("notification vanished"))?;
     Ok(Json(masked(saved)))
 }
 
 /// Restore masked secrets from the stored copy (same kind, same server); a mask with
-/// nothing to restore it from is refused.
-async fn restore_secrets(app: &AppState, n: &mut Notification) -> ApiResult<()> {
+/// nothing to restore it from is refused. Returns the stored config, for [`notify::validate`].
+async fn restore_secrets(app: &AppState, n: &mut Notification) -> ApiResult<Option<serde_json::Value>> {
     let stored = if n.id > 0 { notify::get(&app.db, n.id).await?.filter(|s| s.kind == n.kind) } else { None };
-    notify::unmask(n.kind, &mut n.config, stored.as_ref().map(|s| &s.config))
+    let stored = stored.map(|s| s.config);
+    notify::unmask(n.kind, &mut n.config, stored.as_ref())?;
+    Ok(stored)
 }
 
 pub async fn update(
@@ -42,8 +44,8 @@ pub async fn update(
         return Err(ApiError::not_found("Notification not found"));
     }
     n.id = id;
-    restore_secrets(&app, &mut n).await?;
-    notify::validate(&mut n)?;
+    let stored = restore_secrets(&app, &mut n).await?;
+    notify::validate(&mut n, stored.as_ref())?;
     notify::update(&app.db, &n).await?;
     let saved = notify::get(&app.db, id).await?.ok_or_else(|| ApiError::not_found("Notification not found"))?;
     Ok(Json(masked(saved)))
@@ -64,8 +66,8 @@ pub struct TestResult {
 }
 
 pub async fn test(State(app): State<AppState>, JsonBody(mut n): JsonBody<Notification>) -> ApiResult<Json<TestResult>> {
-    restore_secrets(&app, &mut n).await?;
-    notify::validate(&mut n)?;
+    let stored = restore_secrets(&app, &mut n).await?;
+    notify::validate(&mut n, stored.as_ref())?;
     let msg = Message {
         event_type: "test".into(),
         message: "Test notification from LibriSync".into(),
@@ -88,30 +90,35 @@ pub struct AbsBody {
 }
 
 pub async fn abs_libraries(State(app): State<AppState>, JsonBody(b): JsonBody<AbsBody>) -> ApiResult<Json<Vec<AbsLibrary>>> {
+    // The saved connection the UI is editing, if it says which.
+    let saved = match b.id {
+        Some(id) => notify::get(&app.db, id).await?.filter(|n| n.kind == Kind::Audiobookshelf),
+        None => None,
+    };
+    let saved_url = saved.as_ref().and_then(|n| n.config.get("url")).and_then(|u| u.as_str());
+    // An unchanged saved address is used as saved; a new one is normalised, as saving it will.
+    let base = notify::abs_base(&b.url, saved_url).map_err(|e| ApiError::invalid_field("url", e))?;
     let key = if b.api_key == MASK {
         // The UI is editing a saved connection whose key it only has masked.
-        let stored = match b.id {
-            Some(id) => notify::get(&app.db, id).await?,
+        let stored = match saved {
+            Some(n) => Some(n),
             // Without an id, the saved connection to the same server.
-            None => notify::list(&app.db)
-                .await?
-                .into_iter()
-                .filter(|n| n.kind == Kind::Audiobookshelf)
-                .find(|n| n.config.get("url").and_then(|u| u.as_str()) == Some(b.url.as_str())),
+            None => notify::list(&app.db).await?.into_iter().filter(|n| n.kind == Kind::Audiobookshelf).find(|n| {
+                n.config.get("url").and_then(|u| u.as_str()).is_some_and(|u| {
+                    notify::abs_base(u, Some(u)).ok().as_deref() == Some(base.as_str())
+                        || notify::normalize_abs_url(u).ok().as_deref() == Some(base.as_str())
+                })
+            }),
         };
         stored
-            .filter(|n| n.kind == Kind::Audiobookshelf)
             // Never send the stored key to a different server.
-            .filter(|n| n.config.get("url").and_then(|u| u.as_str()).is_some_and(|u| notify::same_server(u, &b.url)))
+            .filter(|n| n.config.get("url").and_then(|u| u.as_str()).is_some_and(|u| notify::same_server(u, &base)))
             .and_then(|n| n.config.get("apiKey").and_then(|k| k.as_str()).map(String::from))
             .ok_or_else(|| ApiError::invalid_field("apiKey", "enter the API key"))?
     } else {
         b.api_key
     };
-    if url::Url::parse(&b.url).map(|u| !matches!(u.scheme(), "http" | "https")).unwrap_or(true) {
-        return Err(ApiError::invalid_field("url", "must be an http(s) URL"));
-    }
-    notify::abs_libraries(&app.http, &b.url, &key)
+    notify::abs_libraries(&app.http, &base, &key)
         .await
         .map(Json)
         .map_err(ApiError::provider)

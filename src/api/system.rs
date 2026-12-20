@@ -32,7 +32,10 @@ pub struct SystemStatus {
     accounts: i64,
     books: i64,
     downloaded: i64,
+    /// Book downloads waiting or under way.
     queued: i64,
+    /// PDF-only fetches (back-fill of downloaded books' supplements) waiting or under way.
+    queued_supplements: i64,
     /// `LIBRISYNC_LOCKDOWN`: changes need a signed-in admin; keys and devices are limited.
     lockdown: bool,
     /// A Tailscale container next to the server, if any (`state: "off"` when none).
@@ -45,13 +48,14 @@ fn is_docker() -> bool {
 }
 
 pub async fn status(State(app): State<AppState>) -> ApiResult<Json<SystemStatus>> {
-    let (accounts, books, downloaded, queued): (i64, i64, i64, i64) = sqlx::query_as(
+    let (accounts, books, downloaded, queued, queued_supplements): (i64, i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM core.Accounts),
                 (SELECT COUNT(*) FROM core.Books b WHERE b.content_type != 4 AND EXISTS (
                     SELECT 1 FROM core.BookAccounts ba JOIN core.Accounts a ON a.account_id = ba.account
                     WHERE ba.book_id = b.book_id AND ba.is_deleted = 0)),
                 (SELECT COUNT(*) FROM downloads),
-                (SELECT COUNT(*) FROM queue WHERE state IN ('queued','waiting','planning','running'))",
+                (SELECT COUNT(*) FROM queue WHERE kind = 'book' AND state IN ('queued','waiting','planning','running')),
+                (SELECT COUNT(*) FROM queue WHERE kind = 'supplement' AND state IN ('queued','waiting','planning','running'))",
     )
     .fetch_one(&app.db)
     .await?;
@@ -67,6 +71,7 @@ pub async fn status(State(app): State<AppState>) -> ApiResult<Json<SystemStatus>
         books,
         downloaded,
         queued,
+        queued_supplements,
         lockdown: app.cfg.lockdown,
         tailscale: app.tailscale(),
     }))

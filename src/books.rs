@@ -40,6 +40,9 @@ pub struct BookView {
     pub output_path: Option<String>,
     pub format: Option<String>,
     pub downloaded_at: Option<String>,
+    /// A downloaded Audible book's PDF supplement: `saved`, `none` (Audible has none),
+    /// `failed`; `null` when not tried, or the book has no PDF.
+    pub pdf_status: Option<String>,
     pub last_error: Option<String>,
     pub backoff_until: Option<String>,
     /// Paired devices waiting for this book ("server + phone").
@@ -154,6 +157,7 @@ struct Row {
     output_path: Option<String>,
     format: Option<String>,
     downloaded_at: Option<String>,
+    pdf_status: Option<String>,
     qerror: Option<String>,
     backoff_until: Option<String>,
     status: String,
@@ -187,7 +191,7 @@ fn base_sql(q: &BookQuery, now: &str, binds: &mut Vec<Bind>) -> String {
                 b.title, b.subtitle, b.length_in_minutes, b.date_published, b.created_at,
                 COALESCE(b.picture_large, b.picture_id) AS cover,
                 (SELECT MIN(ba.date_added) FROM core.BookAccounts ba WHERE ba.book_id = b.book_id AND ba.is_deleted = 0) AS purchase_date,
-                d.output_path, d.format, d.downloaded_at, d.contributor_user_id, d.contributor_name,
+                d.output_path, d.format, d.downloaded_at, d.contributor_user_id, d.contributor_name, d.pdf_status,
                 q.error AS qerror,
                 CASE WHEN tb.until > ?1 THEN tb.until END AS backoff_until,
                 CASE WHEN d.book_id IS NOT NULL THEN 'downloaded'
@@ -432,6 +436,7 @@ async fn hydrate(pool: &SqlitePool, rows: Vec<Row>) -> sqlx::Result<Vec<BookView
                 output_path: r.output_path,
                 format: r.format,
                 downloaded_at: r.downloaded_at,
+                pdf_status: r.pdf_status,
                 last_error: if show_error { r.qerror } else { None },
                 backoff_until: r.backoff_until,
                 wanted_by,
@@ -453,6 +458,7 @@ struct MetaRow {
     cover: Option<String>,
     source: String,
     isbn: Option<String>,
+    copyright: Option<String>,
 }
 
 /// A book's genres: every name on its category ladders (Audible gives e.g.
@@ -483,7 +489,7 @@ async fn genres(pool: &SqlitePool, book_id: i64) -> sqlx::Result<Vec<String>> {
 pub async fn meta(pool: &SqlitePool, product_id: &str) -> sqlx::Result<Option<(BookMeta, String)>> {
     let row: Option<MetaRow> = sqlx::query_as(
         "SELECT book_id, title, subtitle, description, date_published, language,
-                COALESCE(picture_large, picture_id) AS cover, COALESCE(source, 'audible') AS source, isbn
+                COALESCE(picture_large, picture_id) AS cover, COALESCE(source, 'audible') AS source, isbn, copyright
          FROM core.Books WHERE audible_product_id = ?",
     )
     .bind(product_id)
@@ -505,6 +511,7 @@ pub async fn meta(pool: &SqlitePool, product_id: &str) -> sqlx::Result<Option<(B
         series,
         series_sequence,
         publisher: r.publisher,
+        copyright: row.copyright.filter(|c| !c.trim().is_empty()),
         release_date: row.date_published.filter(|d| !d.is_empty()),
         description: Some(html_to_text(&row.description)).filter(|d| !d.is_empty()),
         language: row.language,
@@ -515,6 +522,16 @@ pub async fn meta(pool: &SqlitePool, product_id: &str) -> sqlx::Result<Option<(B
         cover_url: row.cover.filter(|c| !c.trim().is_empty()),
     };
     Ok(Some((meta, row.source)))
+}
+
+/// Whether the library listing names a PDF supplement for the book (`Books.pdf_url`,
+/// Audible only). Libation's `DownloadPdf.Validate` gate: only then is a PDF asked for.
+pub async fn has_supplement(pool: &SqlitePool, product_id: &str) -> sqlx::Result<bool> {
+    let url: Option<Option<String>> = sqlx::query_scalar("SELECT pdf_url FROM core.Books WHERE audible_product_id = ?")
+        .bind(product_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(url.flatten().is_some_and(|u| !u.trim().is_empty()))
 }
 
 /// Store descriptions can be HTML (Audible's are). Reduce one to plain text: block

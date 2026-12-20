@@ -18,6 +18,8 @@ been reviewed upstream.
     own phones. Edits their profile and password. A member cannot change settings, users,
     notifications, logs or tasks, edit the queue, skip/forget books, or touch other
     people's accounts.
+    Upstream's Audible marketplaces (`PUT /accounts/{id}/marketplaces`, `…/probe`) and
+    PDF supplements (`GET /supplements`, the settings) are admin-only too, as upstream has them.
 - **Ownership.** Each store account belongs to the person who connected it. Everyone can
   see every account and its health, but only the owner or an admin can change it.
   Signing in to an account someone else already connected is refused, so tokens can't be
@@ -58,7 +60,7 @@ The response types also gain fields:
 
 The API key is still admin-equivalent.
 
-All state lives in `server.db` (migration `0006_multi_user.sql`), and the core schema is
+All state lives in `server.db` (migration `0008_multi_user.sql`; numbered 0006 before upstream took 0006 and 0007, and renumbered in place at startup), and the core schema is
 untouched. **Don't downgrade to an upstream image after inviting people.**
 
 ## Not done yet

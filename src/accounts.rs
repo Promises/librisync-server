@@ -49,6 +49,9 @@ pub struct AccountView {
     pub daily_licence_cap: Option<u32>,
     pub auth_status: String,
     pub syncing: bool,
+    /// Audible marketplaces synced besides the account's own (`locale`), lowercase country
+    /// codes; empty for other providers.
+    pub additional_marketplaces: Vec<String>,
     /// Who connected it (multi-user); `null` = communal (the LibriVox shelf) or admin-managed.
     pub owner: Option<OwnerRef>,
 }
@@ -85,6 +88,7 @@ struct ViewRow {
     licences: i64,
     owner_id: Option<i64>,
     owner_name: Option<String>,
+    additional_marketplaces: Option<String>,
 }
 
 const VIEW_SQL: &str = "
@@ -105,6 +109,7 @@ SELECT a.account_id,
           JOIN downloads d ON d.book_id = b.audible_product_id
          WHERE ba.account = a.account_id AND ba.is_deleted = 0) AS downloaded_count,
        (SELECT COUNT(*) FROM licence_requests l WHERE l.pacing_key = s.pacing_key AND l.time > ?) AS licences,
+       a.additional_marketplaces,
        o.user_id AS owner_id,
        COALESCE(NULLIF(TRIM(u.display_name), ''), u.username) AS owner_name
 FROM core.Accounts a
@@ -143,6 +148,14 @@ fn to_view(r: ViewRow, cap: u32, now: DateTime<Utc>, syncing: bool) -> AccountVi
         licences_last24h: if audible { r.licences } else { 0 },
         daily_licence_cap: audible.then_some(cap),
         auth_status: r.auth_status,
+        additional_marketplaces: if audible {
+            r.additional_marketplaces
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        },
         provider: r.provider,
         syncing,
         owner: match (r.owner_id, r.owner_name) {
@@ -256,6 +269,28 @@ impl TokenLocks {
     fn lock_for(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(id.to_string()).or_default().clone()
+    }
+}
+
+/// The shortest time between two marketplace probes of one account
+/// (`POST /accounts/{id}/marketplaces/probe`): each is a dozen library requests.
+pub const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// When each account's marketplaces were last probed (in memory: a restart allows one more).
+#[derive(Default)]
+pub struct ProbeTimes(std::sync::Mutex<HashMap<String, std::time::Instant>>);
+
+impl ProbeTimes {
+    /// Record a probe of `id` at `now`, unless one was made less than [`PROBE_INTERVAL`]
+    /// ago; then return how long is left.
+    pub fn try_claim(&self, id: &str, now: std::time::Instant) -> Result<(), std::time::Duration> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, at| now.saturating_duration_since(*at) < PROBE_INTERVAL);
+        if let Some(at) = map.get(id) {
+            return Err(PROBE_INTERVAL.saturating_sub(now.saturating_duration_since(*at)));
+        }
+        map.insert(id.to_string(), now);
+        Ok(())
     }
 }
 
@@ -454,6 +489,72 @@ pub async fn check_claim(app: &App, account_id: &str, actor: &crate::auth::Actor
     .into())
 }
 
+/// What [`forget_licence_refusals`] cleared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForgottenRefusals {
+    /// Title backoffs (licence denials) of this account that were removed.
+    pub backoffs: u64,
+    /// Whether the customer had a running cooldown or hold that was lifted.
+    pub cooldown_lifted: bool,
+}
+
+/// A new Audible device registration replaced the account's previous one (signing in
+/// again with a new device serial): forget what the old registration was refused.
+///
+/// - **Title backoffs** of this account are deleted, as Libation does on re-registration
+///   (fb8b53cf: `ClearForAccount(account, LicenseDenied)`). Every `title_backoff` row is a
+///   licence denial (`PlanFailureKind::Denied`, which includes "not entitled": upstream's
+///   `LicenseDenied` kind covers ownership and Plus eligibility too, and upstream clears
+///   it all), so all of the account's rows go. Other accounts' rows stay, even of the
+///   same customer.
+/// - **The customer's cooldown and hold** are lifted, but the escalation level
+///   (`cooldown_level`) is **kept**. Upstream leaves throttle state alone; we lift it
+///   because the throttles seen so far were caused by the device registration (the
+///   profile it presented), which a new registration replaces. Keeping the level makes
+///   the next licence request a single probe (`pacing`: one in flight while the level is
+///   above zero) and a renewed throttle doubles from where it was, so signing in again is
+///   no way around a real throttle. Removing and re-adding the account (no registration
+///   to replace) clears nothing: see `api::accounts::delete`.
+pub async fn forget_licence_refusals(app: &App, id: &str) -> anyhow::Result<ForgottenRefusals> {
+    let key = ensure_state(app, id).await?;
+    let now = time::fmt(time::now());
+    let mut tx = app.db.begin().await?;
+    let backoffs = sqlx::query("DELETE FROM title_backoff WHERE account_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    let cooldown_lifted = sqlx::query(
+        "UPDATE licence_pacing SET cooldown_until = NULL, cooldown_reason = NULL, hold_until = NULL, hold_reason = NULL
+         WHERE pacing_key = ?1 AND (cooldown_until > ?2 OR hold_until > ?2)",
+    )
+    .bind(&key)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    tx.commit().await?;
+    app.queue.wake();
+    Ok(ForgottenRefusals { backoffs, cooldown_lifted })
+}
+
+/// The stored spelling of `account_id` among `provider`'s accounts: an exact match first,
+/// else a case-variant, as the core's `save_account` matches. Unlike the core's
+/// `resolve_account_id`, another provider's account never matches.
+pub async fn stored_spelling(pool: &SqlitePool, account_id: &str, provider: &str) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT account_id FROM core.Accounts
+         WHERE account_id = ?1 COLLATE NOCASE AND COALESCE(provider, 'audible') = ?2
+         ORDER BY account_id = ?1 DESC, updated_at DESC, rowid DESC
+         LIMIT 1",
+    )
+    .bind(account_id)
+    .bind(provider)
+    .fetch_optional(pool)
+    .await
+}
+
 /// Save a freshly signed-in (or re-signed-in) account and start its first sync.
 pub async fn add(
     app: &crate::state::AppState,
@@ -461,12 +562,21 @@ pub async fn add(
     account_json: &serde_json::Value,
     actor: &crate::auth::Actor,
 ) -> anyhow::Result<AccountView> {
-    check_claim(app, account_id, actor).await?;
-    let existed = rust_core::storage::accounts::get_account(app.core.pool(), account_id)
-        .await?
-        .is_some();
+    let provider = provider_of(account_json)?;
+    let stored = stored_spelling(&app.db, account_id, provider.as_str()).await?;
+    // Ownership is checked against the stored spelling: a case-variant sign-in is the
+    // same account.
+    check_claim(app, stored.as_deref().unwrap_or(account_id), actor).await?;
+    let existed = stored.is_some();
     let json = serde_json::to_string(account_json)?;
     rust_core::storage::accounts::save_account(app.core.pool(), account_id, &json).await?;
+    // Account ids match regardless of case: a sign-in as "Me@x.com" updates a stored
+    // "me@x.com" of the same provider and keeps that spelling, which the server's own
+    // tables must use too.
+    let account_id = stored_spelling(&app.db, account_id, provider.as_str())
+        .await?
+        .unwrap_or_else(|| account_id.to_string());
+    let account_id = account_id.as_str();
     // The first person to connect an account owns it; re-signing in keeps that owner.
     sqlx::query(
         "INSERT INTO account_owners (account_id, user_id, created_at) VALUES (?, ?, ?)
@@ -480,7 +590,6 @@ pub async fn add(
     ensure_state(app, account_id).await?;
     set_auth_status(app, account_id, "ok").await?;
 
-    let provider = provider_of(account_json)?;
     let name = account_json
         .get("account_name")
         .and_then(|n| n.as_str())
@@ -530,6 +639,7 @@ mod tests {
             licences: 4,
             owner_id: None,
             owner_name: None,
+            additional_marketplaces: Some(r#"["uk","de"]"#.into()),
         }
     }
 
@@ -543,6 +653,8 @@ mod tests {
         assert_eq!(v.locale.as_deref(), Some("us"));
         assert_eq!(v.daily_licence_cap, Some(20));
         assert_eq!(v.licences_last24h, 4);
+        assert_eq!(v.additional_marketplaces, vec!["uk", "de"]);
+        assert!(to_view(row("chirp"), 20, time::now(), false).additional_marketplaces.is_empty());
     }
 
     #[test]

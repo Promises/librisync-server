@@ -24,6 +24,7 @@ export const keys = {
   bookList: (q: BookQuery) => ['books', 'list', q] as const,
   book: (id: string) => ['books', 'detail', id] as const,
   wanted: ['wanted'] as const,
+  supplements: ['supplements'] as const,
   wantedList: (q: PageParams) => ['wanted', q] as const,
   queue: ['queue'] as const,
   history: ['history'] as const,
@@ -67,6 +68,9 @@ export const useWanted = (q: PageParams) =>
     queryFn: () => booksApi.wanted(q),
     placeholderData: keepPreviousData,
   });
+
+export const useSupplements = (enabled = true) =>
+  useQuery({ queryKey: keys.supplements, queryFn: booksApi.supplements, enabled });
 
 /** Kept fresh by SSE; the slow poll only covers a dropped event stream. */
 export const useQueue = () =>

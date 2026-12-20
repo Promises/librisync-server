@@ -4,6 +4,8 @@ mod accounts;
 mod auth_routes;
 mod books;
 #[cfg(test)]
+mod account_tests;
+#[cfg(test)]
 mod base_tests;
 #[cfg(test)]
 mod device_tests;
@@ -72,6 +74,8 @@ pub fn router(app: AppState) -> Router {
         .route("/accounts/{id}", get(accounts::get).patch(accounts::patch).delete(accounts::delete))
         .route("/accounts/{id}/sync", post(accounts::sync))
         .route("/accounts/{id}/clear-cooldown", post(accounts::clear_cooldown))
+        .route("/accounts/{id}/marketplaces", axum::routing::put(accounts::set_marketplaces))
+        .route("/accounts/{id}/marketplaces/probe", post(accounts::probe_marketplaces))
         .route("/login/audible/device-code", post(accounts::device_code_start))
         .route(
             "/login/audible/device-code/{session}",
@@ -100,6 +104,7 @@ pub fn router(app: AppState) -> Router {
         .route("/books/{id}/archive.zip", get(files::archive))
         .route("/books/{id}/device-plan", get(files::device_plan))
         .route("/wanted", get(books::wanted))
+        .route("/supplements", get(books::supplements))
         // Queue and history
         .route("/queue", get(queue::list))
         .route("/queue/{id}", axum::routing::delete(queue::cancel))

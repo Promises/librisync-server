@@ -100,6 +100,19 @@ Turn this off under **Settings → Media → Update tags of books already downlo
 you'd rather your existing files weren't changed (Audiobookshelf rescans changed files,
 and backup tools may copy them again); new downloads are tagged either way.
 
+## Audible PDF supplements
+
+Some Audible books come with a companion PDF (maps, tables, the book's illustrations).
+Turn on **Settings → Media → Download PDF supplements** to save it in the book's folder,
+named like the book (`Title.pdf`), where Audiobookshelf picks it up with the book. It
+comes from the licence the download already requested, so it costs no extra licence;
+only a real PDF is kept, and a missing one never fails the book.
+
+For books you downloaded before turning it on, also turn on **Settings → Back-fill →
+Fetch the PDFs of books already downloaded**. Each of those needs a licence request of its
+own (Audible only gives the link in a licence), so they are fetched one at a time after
+the account's books, under the same licence pacing as downloads.
+
 ## Configuration
 
 | Env | Default | |

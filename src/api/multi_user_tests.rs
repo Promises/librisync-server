@@ -94,6 +94,10 @@ async fn the_first_user_is_admin_and_members_are_invited() {
         ("POST", "/api/v1/settings/api-key/regenerate"),
         ("POST", "/api/v1/system/tasks/sync/run"),
         ("PATCH", "/api/v1/users/1"),
+        // Upstream's admin-only routes.
+        ("GET", "/api/v1/supplements"),
+        ("PUT", "/api/v1/accounts/a1/marketplaces"),
+        ("POST", "/api/v1/accounts/a1/marketplaces/probe"),
     ] {
         assert_eq!(call(&app, m, uri, Some(&member), Some(json!({}))).await.status, StatusCode::FORBIDDEN, "{m} {uri}");
     }

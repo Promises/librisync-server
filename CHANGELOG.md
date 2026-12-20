@@ -3,6 +3,61 @@
 Each release is a git tag `vX.Y.Z`. Its section here becomes the GitHub release notes,
 and the image is published as `ghcr.io/promises/librisync-server:X.Y.Z`.
 
+## Unreleased
+
+Brings the server up to the LibriSync core's port of Libation 14.x.
+
+- **More than one Audible marketplace per account.** Audible keeps a separate library per
+  country; a title bought while your Amazon address was set to another country lives in
+  that store. **Accounts → Marketplaces** checks the other marketplaces (only when you ask)
+  and lets you tick the ones to sync with the same sign-in. Licences are requested from
+  the store a book was found in. A marketplace another account of the same login already
+  syncs can't be ticked twice. New API: `PUT /accounts/{id}/marketplaces`,
+  `POST /accounts/{id}/marketplaces/probe`, and `AccountView.additionalMarketplaces`.
+- **Books that left your library are noticed.** After a sync that read every store to its
+  last page with nothing skipped, books it no longer saw (returns, lapsed Plus titles,
+  pre-orders the store stopped listing) are flagged as no longer in the library; the next
+  sync that sees one clears it. Back-fill and new-purchase downloads skip those and books
+  the store marks as not downloadable, instead of spending a refused licence on each.
+- **Signing in to Audible again starts clean.** Signing in again to an account with a new
+  device registration clears its per-title licence denials and lifts its licence cooldown
+  (the next request is a single careful probe). Removing and re-adding an account doesn't.
+- **A newly ticked marketplace's titles are your existing library**, downloaded by
+  back-fill at its usual pace, not a flood of "new purchase" notifications.
+- **Audiobookshelf addresses are forgiving.** A newly entered `…/api`, a browser URL such as
+  `…/library/<id>/bookshelf`, or a bare `host:port` now resolves to the server's base
+  address (a reverse-proxy path prefix is kept) instead of a 404. Saved addresses keep
+  working as they are. Connection errors say
+  which address failed and what to check.
+- **Audible PDF supplements (opt-in).** Turn on **Settings → Media → Download PDF
+  supplements** and an Audible book that comes with a companion PDF gets it saved in its
+  folder, named like the book (`Title.pdf`). The link comes from the licence the download
+  already requested, so it costs no extra licence. Only a real PDF is kept (an error page
+  is discarded), and a PDF that can't be fetched never fails the book. Audiobookshelf
+  picks it up with the book as its ebook. For books downloaded earlier, also turn on
+  **Settings → Back-fill → Fetch the PDFs of books already downloaded**: once an account
+  has no books left to back-fill, its missing PDFs are fetched one at a time. Each of those
+  needs its own licence request (the link is only ever in a licence), so they are paced,
+  capped and cooled down exactly like book downloads, and titles Audible refused are left
+  alone; a PDF already in the folder costs no request, and a PDF that fails is retried
+  at most three times, a day apart, without ever failing or retrying the book. Turning
+  the switches off takes queued PDF fetches out of the queue. A book's PDF state is on its
+  page; new API: `GET /supplements`, `BookView.pdfStatus`, `QueueItem.kind`,
+  `SystemStatus.queuedSupplements`, the `supplement` history event (sent to "every
+  event" notifications only when a PDF is newly saved or fails).
+- **Account ids and emails are masked in the log** (`m…m #3f9a1c`), so a log can be shared
+  in a bug report.
+- **Core fixes from the Libation 14.x port**, including: a download from a host that ignores
+  ranges and drops the connection no longer retries forever; HTML error pages from Audible
+  are reported as errors; token refreshes are single-flight; the store's copyright line is
+  written into M4B files; chapter timings from the licensed version's metadata.
+- **Upgrading:** back up `/config` first. The core database migrates on the first start
+  (copyright, sync generations, per-account Plus and marketplace columns). Accounts whose
+  ids differed only in letter case (a Libro.fm email typed two ways) are merged into one,
+  and the server's own records of the merged-away spelling (history, downloads, queue,
+  licence log and backoffs, settings) move with it. The server database gains columns
+  for PDF supplements; both PDF switches start off.
+
 ## v0.3.0
 
 - **Audiobooks.com.** Add an Audiobooks.com account with its email and password (Google,

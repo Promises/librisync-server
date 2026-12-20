@@ -144,12 +144,23 @@ async fn account_json(
     Ok((id, json))
 }
 
-/// Save a signed-in Audible account. When it replaces an existing registration of the
-/// same account (signing in again), the old device is deregistered afterwards, best
-/// effort: it would otherwise linger in the customer's Amazon device list.
+/// Save a signed-in Audible account.
+///
+/// When it replaces an existing registration of the same account with a new device
+/// (signing in again: the stored account exists and its device serial differs), the
+/// refusals the old registration earned are forgotten ([`accounts::forget_licence_refusals`],
+/// recorded in history) and the old device is deregistered afterwards, best effort: it
+/// would otherwise linger in the customer's Amazon device list. A first sign-in, or one
+/// after the account was removed, forgets nothing: removing and re-adding an account must
+/// not clear a throttle.
+///
+/// Signing in to an account someone else connected (multi-user) is refused before any of
+/// this, so only its owner (or an admin) can make a re-registration forget refusals.
 async fn save_audible_account(app: &AppState, account_id: &str, json: &Value, actor: &Actor) -> anyhow::Result<AccountView> {
+    let audible = rust_core::providers::ProviderId::Audible.as_str();
+    let stored = accounts::stored_spelling(&app.db, account_id, audible).await?;
     // Someone else's account: refuse, and take back the registration Amazon just made.
-    if let Err(e) = accounts::check_claim(app, account_id, actor).await {
+    if let Err(e) = accounts::check_claim(app, stored.as_deref().unwrap_or(account_id), actor).await {
         if let Ok(fresh) = serde_json::from_value::<rust_core::api::auth::Account>(json.clone()) {
             tokio::spawn(async move {
                 if let Err(e) = rust_core::api::auth::deregister_device(&fresh).await {
@@ -159,9 +170,52 @@ async fn save_audible_account(app: &AppState, account_id: &str, json: &Value, ac
         }
         return Err(e);
     }
-    let previous = accounts::load_json(app, account_id).await.ok().flatten();
-    let view = accounts::add(app, account_id, json, actor).await?;
-    if let Some(old) = previous.and_then(|p| device_to_deregister(&p, json)) {
+    let previous = match stored {
+        Some(stored) => accounts::load_json(app, &stored).await.ok().flatten(),
+        None => None,
+    };
+    let reregistered = previous.as_ref().is_some_and(|p| replaces_registration(p, json));
+    let mut view = accounts::add(app, account_id, json, actor).await?;
+    if reregistered {
+        match accounts::forget_licence_refusals(app, &view.id).await {
+            Ok(forgot) => {
+                let mut message = format!("Signed in again to Audible account {} with a new device registration", view.name);
+                if forgot.backoffs > 0 || forgot.cooldown_lifted {
+                    let mut cleared = Vec::new();
+                    if forgot.backoffs > 0 {
+                        cleared.push(format!("{} title licence denial(s)", forgot.backoffs));
+                    }
+                    if forgot.cooldown_lifted {
+                        cleared.push("the licence cooldown (the next request is a single probe)".to_string());
+                    }
+                    message.push_str(&format!("; cleared {}", cleared.join(" and ")));
+                }
+                tracing::info!(
+                    "Account {}: new Audible registration; cleared {} title backoff(s), cooldown lifted: {}",
+                    crate::logging::mask_id(&view.id),
+                    forgot.backoffs,
+                    forgot.cooldown_lifted
+                );
+                crate::history::record(
+                    app,
+                    crate::history::NewEvent::new("accountAdded", message)
+                        .account(&view.id)
+                        .data(serde_json::json!({
+                            "reregistered": true,
+                            "backoffsCleared": forgot.backoffs,
+                            "cooldownLifted": forgot.cooldown_lifted,
+                        }))
+                        .actor(actor.user_id),
+                )
+                .await;
+            }
+            Err(e) => tracing::warn!("Could not clear licence refusals after a new Audible registration: {e:#}"),
+        }
+        // The view was read before the cooldown was lifted.
+        view = accounts::get(app, &view.id).await?.unwrap_or(view);
+        app.hub.publish("account", &view);
+    }
+    if let Some(old) = previous.as_ref().and_then(|p| device_to_deregister(p, json)) {
         tokio::spawn(async move {
             match rust_core::api::auth::deregister_device(&old).await {
                 Ok(()) => tracing::info!("Deregistered the previous device of a re-signed-in Audible account"),
@@ -172,11 +226,19 @@ async fn save_audible_account(app: &AppState, account_id: &str, json: &Value, ac
     Ok(view)
 }
 
-/// The previous registration to deregister: an Audible account with a different
-/// device serial than the new one. The same serial would deregister the new device.
+/// The previous registration to deregister, when `new` replaces it.
 fn device_to_deregister(previous: &Value, new: &Value) -> Option<rust_core::api::auth::Account> {
-    if accounts::provider_of(previous).ok()? != rust_core::providers::ProviderId::Audible {
-        return None;
+    replaces_registration(previous, new)
+        .then(|| serde_json::from_value(previous.clone()).ok())
+        .flatten()
+}
+
+/// Whether `new` replaces `previous`'s device registration: `previous` is an Audible
+/// account with a device serial, and the new one's differs. (The same serial is the same
+/// registration; deregistering it would deregister the new device.)
+fn replaces_registration(previous: &Value, new: &Value) -> bool {
+    if accounts::provider_of(previous).ok() != Some(rust_core::providers::ProviderId::Audible) {
+        return false;
     }
     let serial = |v: &Value| {
         v.pointer("/identity/device_serial_number")
@@ -184,11 +246,10 @@ fn device_to_deregister(previous: &Value, new: &Value) -> Option<rust_core::api:
             .filter(|s| !s.is_empty())
             .map(String::from)
     };
-    let old_serial = serial(previous)?;
-    if Some(&old_serial) == serial(new).as_ref() {
-        return None;
+    match serial(previous) {
+        Some(old) => serial(new).as_ref() != Some(&old),
+        None => false,
     }
-    serde_json::from_value(previous.clone()).ok()
 }
 
 pub async fn start_device_code(app: &AppState, locale_code: &str, actor: Actor) -> Result<DeviceCodeSession, ApiError> {
@@ -401,20 +462,118 @@ pub async fn complete_external(app: &AppState, id: &str, response_url: &str, act
 mod tests {
     use super::*;
 
+    /// The API key: admin, no person.
+    const ADMIN: Actor = Actor { user_id: None, admin: true };
+
+    /// An Audible account's JSON as a sign-in saves it, registered as device `serial`.
+    fn account(serial: &str, provider: &str) -> Value {
+        use rust_core::api::auth::{AccessToken, Account, Identity};
+        let mut a = Account::new("amzn1.account.X:us".into()).unwrap();
+        // Valid for a day, so the sync a save starts doesn't try to refresh it.
+        let token = AccessToken { token: "t".into(), expires_at: chrono::Utc::now() + Duration::days(1) };
+        let locale = Locale::from_country_code("us").unwrap();
+        let mut identity = Identity::new(token, "r".into(), "k".into(), "adp".into(), locale);
+        identity.device_serial_number = serial.into();
+        a.identity = Some(identity);
+        let mut v = serde_json::to_value(&a).unwrap();
+        v["provider"] = Value::from(provider);
+        v
+    }
+
+    /// Only a sign-in that replaces an existing account's registration with a new device
+    /// forgets its licence refusals; a first sign-in (also after removing the account) or
+    /// the same device again forgets nothing.
+    #[tokio::test]
+    async fn only_a_new_registration_of_an_existing_account_forgets_licence_refusals() {
+        let (app, _dir) = crate::test_support::test_app().await;
+        let id = "amzn1.account.X:us";
+        let refuse = || async {
+            let until = time::fmt(time::now() + Duration::days(3));
+            sqlx::query("INSERT OR REPLACE INTO title_backoff (book_id, account_id, level, until) VALUES ('B1', ?, 2, ?)")
+                .bind(id)
+                .bind(&until)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            accounts::ensure_pacing(&app.db, "amzn1.account.X").await.unwrap();
+            sqlx::query("UPDATE licence_pacing SET cooldown_until = ?, cooldown_level = 2 WHERE pacing_key = 'amzn1.account.X'")
+                .bind(&until)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        };
+        let refusals = || async {
+            let backoffs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM title_backoff").fetch_one(&app.db).await.unwrap();
+            let (cooldown, level): (Option<String>, i64) =
+                sqlx::query_as("SELECT cooldown_until, cooldown_level FROM licence_pacing WHERE pacing_key = 'amzn1.account.X'")
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap();
+            (backoffs, cooldown.is_some(), level)
+        };
+        let reregistrations = || async {
+            let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history WHERE event = 'accountAdded' AND data LIKE '%reregistered%'")
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+            n
+        };
+
+        refuse().await;
+        save_audible_account(&app, id, &account("A", "audible"), &ADMIN).await.unwrap();
+        assert_eq!(refusals().await, (1, true, 2), "a first sign-in replaces nothing");
+        save_audible_account(&app, id, &account("A", "audible"), &ADMIN).await.unwrap();
+        assert_eq!(refusals().await, (1, true, 2), "the same device");
+        assert_eq!(reregistrations().await, 0);
+
+        save_audible_account(&app, id, &account("B", "audible"), &ADMIN).await.unwrap();
+        assert_eq!(refusals().await, (0, false, 2), "a new device: backoffs and cooldown go, the level stays");
+        assert_eq!(reregistrations().await, 1);
+
+        // Removed and added again: a throttle must not be forgotten.
+        refuse().await;
+        rust_core::storage::accounts::delete_account(app.core.pool(), id).await.unwrap();
+        sqlx::query("DELETE FROM account_state").execute(&app.db).await.unwrap();
+        save_audible_account(&app, id, &account("C", "audible"), &ADMIN).await.unwrap();
+        assert_eq!(refusals().await, (1, true, 2));
+        assert_eq!(reregistrations().await, 1);
+    }
+
+    /// Multi-user: someone else's sign-in to an account is refused before it can replace
+    /// the registration, so it forgets none of the account's licence refusals.
+    #[tokio::test]
+    async fn another_users_new_registration_forgets_nothing() {
+        let (app, _dir) = crate::test_support::test_app().await;
+        let id = "amzn1.account.X:us";
+        save_audible_account(&app, id, &account("A", "audible"), &ADMIN).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, created_at, role) VALUES (1, 'kai', 'x', 't', 'admin'), (2, 'mom', 'x', 't', 'member');
+             INSERT OR REPLACE INTO account_owners (account_id, user_id, created_at) VALUES ('amzn1.account.X:us', 1, 't');
+             INSERT INTO title_backoff (book_id, account_id, level, until) VALUES ('B1', 'amzn1.account.X:us', 1, '2999-01-01T00:00:00.000Z');",
+        )
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+        // Unreadable as an account, so the refusal's clean-up has no device to deregister
+        // (the test stays offline).
+        let mut theirs = account("B", "audible");
+        theirs.as_object_mut().unwrap().remove("account_id");
+        let mom = Actor { user_id: Some(2), admin: false };
+        let err = save_audible_account(&app, id, &theirs, &mom).await.unwrap_err();
+        assert!(err.downcast_ref::<accounts::ClaimRefused>().is_some(), "{err:#}");
+        let backoffs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM title_backoff").fetch_one(&app.db).await.unwrap();
+        assert_eq!(backoffs, 1);
+        let stored = accounts::load_json(&app, id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.pointer("/identity/device_serial_number").and_then(Value::as_str),
+            Some("A"),
+            "the owner's registration stays"
+        );
+    }
+
     #[test]
     fn only_a_replaced_audible_device_is_deregistered() {
-        use rust_core::api::auth::{AccessToken, Account, Identity};
-        let account = |serial: &str, provider: &str| {
-            let mut a = Account::new("amzn1.account.X:us".into()).unwrap();
-            let token = AccessToken { token: "t".into(), expires_at: chrono::Utc::now() };
-            let locale = Locale::from_country_code("us").unwrap();
-            let mut identity = Identity::new(token, "r".into(), "k".into(), "adp".into(), locale);
-            identity.device_serial_number = serial.into();
-            a.identity = Some(identity);
-            let mut v = serde_json::to_value(&a).unwrap();
-            v["provider"] = Value::from(provider);
-            v
-        };
         let old = device_to_deregister(&account("A", "audible"), &account("B", "audible")).expect("a replaced device");
         assert_eq!(old.identity.unwrap().device_serial_number, "A", "the old device, not the new one");
         // The same serial is the device just registered: never deregister it.

@@ -3,6 +3,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use rust_core::api::auth::Locale;
+use rust_core::api::marketplaces::{MarketplaceProbeOutcome, MarketplaceProbeResult};
 use rust_core::providers::{AnyProvider, ProviderId};
 use rust_core::LibationError;
 use serde::{Deserialize, Serialize};
@@ -198,6 +199,8 @@ pub async fn delete(
     // Disconnecting drops ownership; downloaded books stay in the pool and keep their
     // contributor (downloads.contributor_*).
     sqlx::query("DELETE FROM account_owners WHERE account_id = ?").bind(&id).execute(&app.db).await?;
+    // Like the account's own baseline (account_state), its stores' baselines start over.
+    sqlx::query("DELETE FROM store_baseline WHERE account_id = ?").bind(&id).execute(&app.db).await?;
     history::record(
         &app,
         NewEvent::new("accountRemoved", format!("Removed {} account {name}", provider.as_str())).account(&id).actor(principal.user_id()),
@@ -224,6 +227,146 @@ pub async fn clear_cooldown(
     manageable(&app, &principal, &id).await?;
     accounts::clear_cooldown(&app, &id).await?;
     let view = view_or_404(&app, &id).await?;
+    app.hub.publish("account", &view);
+    Ok(Json(view))
+}
+
+/// One marketplace in `POST /accounts/{id}/marketplaces/probe` (`MarketplaceProbe` in API.md).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplaceProbeView {
+    country_code: String,
+    name: String,
+    outcome: MarketplaceProbeOutcome,
+    title_count: Option<i64>,
+    claimed_by: Option<String>,
+    error: Option<String>,
+    can_add: bool,
+}
+
+impl From<MarketplaceProbeResult> for MarketplaceProbeView {
+    fn from(r: MarketplaceProbeResult) -> Self {
+        Self {
+            can_add: r.can_add(),
+            country_code: r.country_code.to_ascii_lowercase(),
+            name: r.name,
+            outcome: r.outcome,
+            title_count: r.title_count,
+            claimed_by: r.claimed_by,
+            error: r.error,
+        }
+    }
+}
+
+async fn audible_or_400(app: &AppState, id: &str) -> ApiResult<AccountView> {
+    let view = view_or_404(app, id).await?;
+    if view.provider != ProviderId::Audible.as_str() {
+        return Err(ApiError::invalid("Only Audible accounts have marketplaces"));
+    }
+    Ok(view)
+}
+
+/// `POST /accounts/{id}/marketplaces/probe`: ask every other Audible marketplace whether
+/// this account holds titles there (one library request each, spaced). Only on request:
+/// nothing is saved, and nothing calls it on a schedule.
+///
+/// A probe is a burst of a dozen library requests, so it is guarded: refused while the
+/// customer is in a licence cooldown or "Audible unavailable" hold (more requests only
+/// add to a throttle), at most one per account every [`accounts::PROBE_INTERVAL`]
+/// (counted from the attempt, whatever its outcome), and never alongside the account's
+/// sync: it holds the account's sync slot, so a sync started meanwhile is skipped (the
+/// scheduler starts it again on its next pass) and a second probe is refused.
+pub async fn probe_marketplaces(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Vec<MarketplaceProbeView>>> {
+    let view = audible_or_400(&app, &id).await?;
+    if let Some(until) = &view.cooldown_until {
+        // As the app does: while Audible throttles the customer, more requests only add to it.
+        return Err(ApiError::account_cooldown(format!(
+            "Audible is limiting requests from this account, so marketplaces can't be checked until the cooldown ends ({until})"
+        )));
+    }
+    let now = crate::time::now();
+    let key = accounts::ensure_state(&app, &id).await?;
+    let pacing = accounts::pacing(&app.db, &key, now).await?;
+    if let Some(until) = pacing.hold_until.filter(|u| *u > now) {
+        return Err(ApiError::account_cooldown(format!(
+            "Audible was unavailable for this account just now, so marketplaces can't be checked until {}",
+            crate::time::local_label(until)
+        )));
+    }
+    let Some(sync_slot) = app.syncs.try_start(&id) else {
+        return Err(ApiError::conflict(
+            "This account is syncing (or its marketplaces are being checked); try again when it has finished",
+        ));
+    };
+    if let Err(wait) = app.probes.try_claim(&id, std::time::Instant::now()) {
+        return Err(ApiError::too_soon(
+            format!(
+                "Marketplaces of this account were checked less than {} minutes ago; try again in {} minute(s)",
+                accounts::PROBE_INTERVAL.as_secs() / 60,
+                wait.as_secs().div_ceil(60).max(1)
+            ),
+            wait.as_secs().max(1),
+        ));
+    }
+    accounts::publish(&app, &id).await;
+    let results = probe_now(&app, &id).await;
+    drop(sync_slot);
+    accounts::publish(&app, &id).await;
+    Ok(Json(results?))
+}
+
+async fn probe_now(app: &AppState, id: &str) -> ApiResult<Vec<MarketplaceProbeView>> {
+    // Refresh under the account's token lock; the probe's own check then finds it fresh.
+    let creds = match accounts::fresh_credentials(app, id).await {
+        Ok(Some(creds)) => creds,
+        Ok(None) => return Err(ApiError::not_found("Account not found")),
+        Err(accounts::CredentialError::Refresh(e)) => {
+            return Err(ApiError::provider(format!("Could not refresh this account's sign-in: {e}")))
+        }
+        Err(accounts::CredentialError::Db(e)) => return Err(e.into()),
+    };
+    let account: rust_core::api::auth::Account = serde_json::from_value(creds)
+        .map_err(|e| ApiError::internal(format!("Stored account is unreadable: {e}")))?;
+    let results = rust_core::api::marketplaces::probe(&app.core, &account)
+        .await
+        .map_err(|e| ApiError::provider(format!("Marketplaces could not be checked: {e}")))?;
+    Ok(results.into_iter().map(MarketplaceProbeView::from).collect())
+}
+
+#[derive(Deserialize)]
+pub struct MarketplacesBody {
+    marketplaces: Vec<String>,
+}
+
+/// `PUT /accounts/{id}/marketplaces`: replace the extra marketplaces the account syncs.
+/// The next sync reads them; one that is dropped makes its books unavailable after the
+/// next complete sync.
+pub async fn set_marketplaces(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    JsonBody(b): JsonBody<MarketplacesBody>,
+) -> ApiResult<Json<AccountView>> {
+    audible_or_400(&app, &id).await?;
+    rust_core::storage::accounts::set_additional_marketplaces(app.core.pool(), &id, &b.marketplaces)
+        .await
+        .map_err(|e| match e {
+            LibationError::InvalidInput(m) => ApiError::invalid_field("marketplaces", m),
+            other => other.into(),
+        })?;
+    let view = view_or_404(&app, &id).await?;
+    // A store that is no longer synced loses its baseline: ticked again later, its first
+    // complete scan sets a new one, so what it gained meanwhile is back-filled, not "new".
+    let kept = serde_json::to_string(&view.additional_marketplaces).map_err(|e| ApiError::internal(e.to_string()))?;
+    sqlx::query("DELETE FROM store_baseline WHERE account_id = ? AND store NOT IN (SELECT value FROM json_each(?))")
+        .bind(&id)
+        .bind(&kept)
+        .execute(&app.db)
+        .await?;
+    tracing::info!(
+        "Account {} now syncs {} extra marketplace(s)",
+        crate::logging::mask_id(&id),
+        view.additional_marketplaces.len()
+    );
     app.hub.publish("account", &view);
     Ok(Json(view))
 }

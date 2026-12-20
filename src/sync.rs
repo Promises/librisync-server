@@ -10,6 +10,12 @@
 //! `ensure_valid_token` (30 min threshold, saving refreshed tokens to the core DB)
 //! before `AudibleClient::sync_library_page`, exactly as the app's bridge does. The
 //! account JSON is re-read from the DB for every page so a mid-sync refresh is used.
+//!
+//! An account is synced as a unit across its stores (`Provider::scan_stores`: the home
+//! store, then any extra Audible marketplaces): one `begin_paged_sync` generation, each
+//! store's pages through `sync_library_page_in`, then one `mark_absent_after_paged_sync`
+//! with the numbers summed. Books are only marked absent when every store reached its
+//! end with nothing skipped or lost — the app's `LibrarySyncWorker` does the same.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -19,11 +25,13 @@ use std::time::Duration as StdDuration;
 use chrono::{DateTime, Duration, Utc};
 use rand::Rng;
 use rust_core::api::library::SyncStats;
-use rust_core::providers::AnyProvider;
+use rust_core::providers::{AnyProvider, ProviderId};
+use rust_core::storage::queries::{self as core_queries, PagedSyncReport};
 use rust_core::LibationError;
 
 use crate::accounts::{self, CredentialError};
 use crate::history::{self, NewEvent};
+use crate::logging::mask_id;
 use crate::queue::{self, EnqueueError, Priority};
 use crate::state::{App, AppState};
 use crate::time;
@@ -59,6 +67,21 @@ pub enum PageError {
     Retryable(String),
     /// Retrying cannot help (credentials rejected): abandon the sync.
     Fatal(String),
+    /// One extra store (an Audible marketplace besides the home one) refused the
+    /// account's sign-in, which the home store accepted: stop reading that store, as an
+    /// incomplete one. The account's sign-in is not at fault, so it is not expired.
+    StoreRefused(String),
+}
+
+/// One extra store's own result in an account's sync (see [`PagedOutcome::extra_stores`]).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct StoreScan {
+    /// Lowercase country code.
+    pub code: String,
+    /// The store's pages ended without stopping early ([`PagedOutcome::ok`]).
+    pub ok: bool,
+    /// Every page read and every item understood ([`PagedOutcome::complete`]).
+    pub complete: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -74,9 +97,42 @@ pub struct PagedOutcome {
     pub stopped: Option<String>,
     /// A fatal (authentication) error.
     pub fatal: Option<String>,
+    /// Books this sync newly flagged as no longer in the library (`absent_from_last_scan`).
+    pub marked_absent: i64,
+    /// Each extra store's own result, in scan order (the home store is the outcome
+    /// itself): what [`finish`] sets each store's baseline from.
+    pub extra_stores: Vec<StoreScan>,
 }
 
 impl PagedOutcome {
+    /// Add one store's outcome to the account's. `store` labels the store's problems
+    /// ("UK: …") when the account scans more than one; the home store is unlabelled.
+    pub fn absorb(&mut self, other: PagedOutcome, store: Option<&str>) {
+        let label = |msg: String| match store {
+            Some(code) => format!("{}: {msg}", code.to_ascii_uppercase()),
+            None => msg,
+        };
+        if let Some(code) = store {
+            self.extra_stores.push(StoreScan { code: code.to_ascii_lowercase(), ok: other.ok(), complete: other.complete() });
+        }
+        self.pages_ok += other.pages_ok;
+        self.items += other.items;
+        self.added += other.added;
+        self.updated += other.updated;
+        self.items_failed += other.items_failed;
+        self.pages_skipped.extend(other.pages_skipped.into_iter().map(|(page, msg)| (page, label(msg))));
+        if let Some(stopped) = other.stopped.map(label) {
+            self.stopped = Some(match self.stopped.take() {
+                Some(earlier) => format!("{earlier}; {stopped}"),
+                None => stopped,
+            });
+        }
+        if self.fatal.is_none() {
+            self.fatal = other.fatal.map(label);
+        }
+        self.marked_absent += other.marked_absent;
+    }
+
     pub fn ok(&self) -> bool {
         self.fatal.is_none() && self.stopped.is_none()
     }
@@ -138,6 +194,10 @@ where
                 }
                 Err(PageError::Fatal(msg)) => {
                     out.fatal = Some(msg);
+                    return out;
+                }
+                Err(PageError::StoreRefused(msg)) => {
+                    out.stopped = Some(msg);
                     return out;
                 }
                 Err(PageError::Retryable(msg)) => {
@@ -263,14 +323,89 @@ async fn sync_locked(app: &AppState, id: &str) -> anyhow::Result<()> {
     let started = time::now();
     // Books.created_at uses SQLite's CURRENT_TIMESTAMP form at second precision.
     let started_core = time::core_fmt(started);
-    // The id, not the display name: Libro.fm and Chirp names are email addresses.
-    tracing::info!("Syncing {} account {id}", provider.as_str());
+    // Never the id or name in plain text: Libro.fm ids and names are email addresses.
+    tracing::info!("Syncing {} account {}", provider.as_str(), mask_id(id));
 
-    let outcome = run_paged(
+    // The LibriVox shelf has no purchase library, so nothing on it can go missing.
+    let shelf = provider == ProviderId::Librivox;
+    let stores = AnyProvider::get(provider)?.as_provider().scan_stores(&account);
+    // One generation for every store of the account. Without one the sync still runs;
+    // it just can't mark anything absent.
+    let generation = if shelf {
+        None
+    } else {
+        match core_queries::begin_paged_sync(app.core.pool(), id).await {
+            Ok(g) => Some(g),
+            Err(e) => {
+                tracing::warn!("Could not start a sync generation for account {}: {e}", mask_id(id));
+                None
+            }
+        }
+    };
+
+    let mut outcome = PagedOutcome::default();
+    for store in &stores {
+        let store_outcome = sync_store(app, id, provider, store.as_deref()).await;
+        if let (Some(code), Some(stopped)) = (store.as_deref(), &store_outcome.stopped) {
+            tracing::warn!("Account {}: marketplace {code} not read to its end: {stopped}", mask_id(id));
+        }
+        let fatal = store_outcome.fatal.is_some();
+        outcome.absorb(store_outcome, store.as_deref());
+        if fatal {
+            // Every store shares the sign-in: the rest would fail the same way.
+            break;
+        }
+    }
+
+    if let Some(generation) = generation {
+        // `ok()` is false when any store stopped early (page limit, failed pages) or the
+        // sign-in failed, so a store that didn't finish can't make its books look removed.
+        let report = PagedSyncReport {
+            generation,
+            reached_end: outcome.ok(),
+            pages_skipped: outcome.pages_skipped.len() as u32,
+            items_failed: outcome.items_failed.max(0) as u32,
+            items_seen: outcome.items.max(0) as u32,
+        };
+        match core_queries::mark_absent_after_paged_sync(app.core.pool(), id, &report).await {
+            Ok(marking) => {
+                if let Some(reason) = marking.skipped {
+                    tracing::debug!("Account {}: books not marked absent: {reason}", mask_id(id));
+                } else if marking.marked > 0 {
+                    tracing::info!("Account {}: {} book(s) no longer in the library", mask_id(id), marking.marked);
+                }
+                outcome.marked_absent = marking.marked;
+            }
+            Err(e) => tracing::warn!("Account {}: marking absent books failed: {e}", mask_id(id)),
+        }
+    }
+
+    finish(app, id, provider.as_str(), &started_core, &outcome).await
+}
+
+/// How a failed page request counts. An authentication error from the home store means
+/// the stored sign-in is no longer accepted (fatal: the account is marked expired). From
+/// an extra store it only says that store refused: the home store accepted the same
+/// sign-in moments earlier (and a token the refresh itself rejects is fatal before any
+/// store is asked), so it stops that store and leaves the account alone.
+pub fn page_error(e: &LibationError, extra_store: bool) -> PageError {
+    match (is_auth_error(e), extra_store) {
+        (true, false) => PageError::Fatal(e.to_string()),
+        (true, true) => PageError::StoreRefused(format!(
+            "this marketplace did not accept the sign-in, so its books were not checked ({e})"
+        )),
+        (false, _) => PageError::Retryable(e.to_string()),
+    }
+}
+
+/// Every page of one store (`None` = the account's home store), with the app's retry policy.
+async fn sync_store(app: &AppState, id: &str, provider: ProviderId, store: Option<&str>) -> PagedOutcome {
+    run_paged(
         &PagePolicy::default(),
         |page| {
             let app = app.clone();
             let id = id.to_string();
+            let store = store.map(str::to_string);
             async move {
                 // Refresh an expiring token under the account's lock, so a download
                 // planning at the same moment doesn't refresh it a second time.
@@ -281,23 +416,20 @@ async fn sync_locked(app: &AppState, id: &str) -> anyhow::Result<()> {
                     Err(e) => return Err(PageError::Retryable(e.to_string())),
                 };
                 let p = AnyProvider::get(provider).map_err(|e| PageError::Fatal(e.to_string()))?;
-                p.as_provider()
-                    .sync_library_page(&app.core, &creds, page)
+                let stats = p
+                    .as_provider()
+                    .sync_library_page_in(&app.core, &creds, store.as_deref(), page)
                     .await
-                    .map_err(|e| {
-                        if is_auth_error(&e) {
-                            PageError::Fatal(e.to_string())
-                        } else {
-                            PageError::Retryable(e.to_string())
-                        }
-                    })
+                    .map_err(|e| page_error(&e, store.is_some()))?;
+                for note in &stats.notes {
+                    tracing::debug!("Sync page {page}{}: {note}", store.as_deref().map(|s| format!(" ({s})")).unwrap_or_default());
+                }
+                Ok(stats)
             }
         },
         tokio::time::sleep,
     )
-    .await;
-
-    finish(app, id, provider.as_str(), &started_core, &outcome).await
+    .await
 }
 
 pub(crate) async fn finish(app: &AppState, id: &str, provider: &str, started_core: &str, outcome: &PagedOutcome) -> anyhow::Result<()> {
@@ -384,7 +516,7 @@ pub(crate) async fn finish(app: &AppState, id: &str, provider: &str, started_cor
                     attempts + 1,
                     message.as_deref().unwrap_or("incomplete")
                 );
-                tracing::warn!("Account {id}: {note}");
+                tracing::warn!("Account {}: {note}", mask_id(id));
                 history::record(app, NewEvent::new("syncCompleted", note).account(id)).await;
             }
         } else if ok {
@@ -396,18 +528,26 @@ pub(crate) async fn finish(app: &AppState, id: &str, provider: &str, started_cor
     } else if !shelf {
         enqueue_new_books(app, id, started_core).await?;
     }
+    // After enqueue_new_books: a store whose first complete scan is this one is
+    // baselined now, so its books were not new purchases above.
+    record_store_baselines(app, id, &outcome.extra_stores).await?;
 
     let summary = format!(
-        "Synced {} item(s): {} added, {} updated{}",
+        "Synced {} item(s): {} added, {} updated{}{}",
         outcome.items,
         outcome.added,
         outcome.updated,
+        if outcome.marked_absent > 0 {
+            format!(", {} no longer in the library", outcome.marked_absent)
+        } else {
+            String::new()
+        },
         message.as_deref().map(|m| format!(" ({m})")).unwrap_or_default()
     );
     let data = serde_json::json!({
         "added": outcome.added, "updated": outcome.updated, "items": outcome.items,
         "itemsFailed": outcome.items_failed, "pagesSkipped": outcome.pages_skipped.len(),
-        "baseline": establishes_baseline,
+        "markedAbsent": outcome.marked_absent, "baseline": establishes_baseline,
     });
     let event = if ok { "syncCompleted" } else { "syncFailed" };
     // The LibriVox shelf has nothing to sync; a daily "Synced 0 items" is noise.
@@ -421,8 +561,58 @@ pub(crate) async fn finish(app: &AppState, id: &str, provider: &str, started_cor
     Ok(())
 }
 
+/// Set the baseline of each extra store (an Audible marketplace besides the home one)
+/// that has none yet, by the account baseline's rules: on the store's first complete
+/// scan, or after [`BASELINE_ATTEMPTS`] scans that reached its end but skipped something.
+///
+/// Until a store has a baseline, its books are never new purchases
+/// ([`enqueue_new_books`]): a newly ticked marketplace's whole existing library would
+/// otherwise arrive as "new" in one sync — a `bookAdded` notification each and a jump
+/// ahead of back-fill's pacing. Back-fill picks them up like any other library book.
+async fn record_store_baselines(app: &App, id: &str, stores: &[StoreScan]) -> anyhow::Result<()> {
+    for store in stores.iter().filter(|s| s.ok) {
+        let (baseline, attempts): (Option<String>, i64) =
+            sqlx::query_as("SELECT baseline_at, attempts FROM store_baseline WHERE account_id = ? AND store = ?")
+                .bind(id)
+                .bind(&store.code)
+                .fetch_optional(&app.db)
+                .await?
+                .unwrap_or((None, 0));
+        if baseline.is_some() {
+            continue;
+        }
+        let set = store.complete || attempts + 1 >= BASELINE_ATTEMPTS;
+        sqlx::query(
+            "INSERT INTO store_baseline (account_id, store, baseline_at, attempts) VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT(account_id, store) DO UPDATE SET baseline_at = excluded.baseline_at, attempts = attempts + 1",
+        )
+        .bind(id)
+        .bind(&store.code)
+        .bind(set.then(|| time::fmt(time::now())))
+        .execute(&app.db)
+        .await?;
+        if set && !store.complete {
+            let note = format!(
+                "Baseline of marketplace {} set although {} scan(s) of it in a row were incomplete; books that \
+                 appear there later are treated as new purchases",
+                store.code.to_ascii_uppercase(),
+                attempts + 1
+            );
+            tracing::warn!("Account {}: {note}", mask_id(id));
+            history::record(app, NewEvent::new("syncCompleted", note).account(id)).await;
+        }
+    }
+    Ok(())
+}
+
 /// Books first seen by this sync are new purchases: record them and queue them at
 /// `new` priority when the account wants that.
+///
+/// Only from the home store and extra stores with a baseline from an earlier sync (see
+/// [`record_store_baselines`]). Only downloadable books: a pre-order is not queued when it
+/// first appears, and when it is released (`is_downloadable` turns on in a later sync)
+/// it is no longer "new" by `created_at`, so back-fill downloads it with its pacing. So
+/// does a title that is absent or not downloadable at first.
 ///
 /// At most [`MAX_NEW_PER_SYNC`] of them, the most recently purchased: a sync that finds
 /// more than that is almost certainly seeing library the baseline missed (a store
@@ -432,7 +622,12 @@ async fn enqueue_new_books(app: &App, id: &str, started_core: &str) -> anyhow::R
     let new_books: Vec<(String, String)> = sqlx::query_as(
         "SELECT b.audible_product_id, b.title FROM core.Books b
          JOIN core.BookAccounts ba ON ba.book_id = b.book_id
-         WHERE ba.account = ? AND ba.is_deleted = 0 AND b.created_at >= ? AND b.content_type != 4
+         WHERE ba.account = ?1 AND ba.is_deleted = 0 AND ba.absent_from_last_scan = 0
+           AND b.is_downloadable = 1 AND b.created_at >= ?2 AND b.content_type != 4
+           AND (COALESCE(ba.marketplace, '') = ''
+                OR EXISTS (SELECT 1 FROM store_baseline sb
+                           WHERE sb.account_id = ?1 AND sb.store = lower(ba.marketplace)
+                             AND sb.baseline_at IS NOT NULL))
          ORDER BY ba.date_added DESC, b.created_at DESC, b.book_id",
     )
     .bind(id)
@@ -456,7 +651,7 @@ async fn enqueue_new_books(app: &App, id: &str, started_core: &str) -> anyhow::R
              leaving {excess} to back-fill",
             new_books.len()
         );
-        tracing::warn!("Account {id}: {message}");
+        tracing::warn!("Account {}: {message}", mask_id(id));
         history::record(
             app,
             NewEvent::new("syncCompleted", message)
@@ -495,8 +690,10 @@ mod tests {
             books_updated: 0,
             books_absent: 0,
             errors: Vec::new(),
+            notes: Vec::new(),
             items_failed: 0,
             has_more,
+            marketplace: None,
         }
     }
 
@@ -620,6 +817,64 @@ mod tests {
         .await;
         assert_eq!(*calls.borrow(), 4);
         assert!(out.stopped.as_deref().unwrap().contains("4-page limit"));
+    }
+
+    #[tokio::test]
+    async fn stores_combine_into_one_outcome_that_names_the_failing_store() {
+        let home = HashMap::from([(1, vec![Ok(stats(250, true))]), (2, vec![Ok(stats(0, false))])]);
+        let (home, _, _) = drive(home, None).await;
+        let uk = HashMap::from([
+            (1, vec![Ok(stats(3, true))]),
+            (2, vec![Err("down")]),
+            (3, vec![Err("down")]),
+            (4, vec![Err("down")]),
+        ]);
+        let (uk, _, _) = drive(uk, None).await;
+
+        let mut both = PagedOutcome::default();
+        both.absorb(home.clone(), None);
+        assert!(both.complete());
+        both.absorb(uk, Some("uk"));
+        assert_eq!((both.pages_ok, both.items, both.added), (3, 253, 253));
+        assert!(!both.ok(), "one store that didn't finish fails the account's sync, so nothing is marked absent");
+        assert_eq!(both.pages_skipped.len(), 3);
+        assert!(both.pages_skipped.iter().all(|(_, m)| m == "UK: down"));
+        assert!(both.stopped.as_deref().unwrap().starts_with("UK: Stopped after 3"));
+
+        let mut fatal = PagedOutcome::default();
+        fatal.absorb(home, None);
+        fatal.absorb(PagedOutcome { fatal: Some("token rejected".into()), ..Default::default() }, Some("de"));
+        assert_eq!(fatal.fatal.as_deref(), Some("DE: token rejected"));
+    }
+
+    #[tokio::test]
+    async fn an_extra_store_that_refuses_the_sign_in_is_a_stopped_store_not_an_expired_account() {
+        let auth = LibationError::AuthenticationFailed { message: "401".into(), account_id: None };
+        assert!(matches!(page_error(&auth, false), PageError::Fatal(_)), "the home store: the sign-in is gone");
+        assert!(matches!(page_error(&auth, true), PageError::StoreRefused(_)));
+        assert!(matches!(page_error(&LibationError::InvalidInput("x".into()), true), PageError::Retryable(_)));
+
+        let calls = RefCell::new(Vec::new());
+        let uk = run_paged(
+            &PagePolicy::default(),
+            |page| {
+                calls.borrow_mut().push(page);
+                let r = if page == 1 { Ok(stats(5, true)) } else { Err(page_error(&auth, true)) };
+                async move { r }
+            },
+            |_| async {},
+        )
+        .await;
+        assert_eq!(calls.into_inner(), vec![1, 2], "not retried");
+        assert_eq!(uk.fatal, None);
+        assert!(!uk.ok(), "incomplete, so nothing is marked absent");
+
+        let mut account = PagedOutcome::default();
+        account.absorb(PagedOutcome { pages_ok: 1, items: 3, ..Default::default() }, None);
+        account.absorb(uk, Some("uk"));
+        assert_eq!(account.fatal, None);
+        assert!(account.stopped.as_deref().unwrap().starts_with("UK: this marketplace did not accept the sign-in"));
+        assert_eq!(account.extra_stores, vec![StoreScan { code: "uk".into(), ok: false, complete: false }]);
     }
 
     #[test]
