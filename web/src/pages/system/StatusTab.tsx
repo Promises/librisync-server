@@ -161,6 +161,12 @@ export function StatusTab() {
               <dt>In queue</dt>
               <dd>{formatNumber(status.data.queued)}</dd>
             </div>
+            {status.data.queuedSupplements > 0 && (
+              <div>
+                <dt>PDFs in queue</dt>
+                <dd>{formatNumber(status.data.queuedSupplements)}</dd>
+              </div>
+            )}
           </dl>
         </Card>
       )}

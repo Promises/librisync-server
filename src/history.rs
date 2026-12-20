@@ -11,6 +11,7 @@ pub const EVENTS: &[&str] = &[
     "grab",
     "download",
     "downloadFailed",
+    "supplement",
     "licenceDenied",
     "licenceThrottled",
     "syncCompleted",

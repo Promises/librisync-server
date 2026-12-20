@@ -61,7 +61,9 @@ Machine codes include `unauthorized`, `locked_down` (403, see Lockdown), `device
 type SystemStatus = {
   version: string; startTime: string; configDir: string; libraryDir: string;
   ffmpegVersion: string | null; isDocker: boolean; os: string;
-  accounts: number; books: number; downloaded: number; queued: number;
+  accounts: number; books: number; downloaded: number;
+  queued: number;              // book downloads queued, waiting or under way
+  queuedSupplements: number;   // PDF-only fetches (PDF back-fill), counted apart
   lockdown: boolean;   // LIBRISYNC_LOCKDOWN — see "Lockdown" below
   tailscale: TailscaleStatus;
 };
@@ -184,6 +186,8 @@ type AccountView = {
   cooldownReason: string | null;
   licencesLast24h: number; dailyLicenceCap: number | null;   // null for DRM-free providers
   authStatus: 'ok' | 'expired' | 'unknown';
+  additionalMarketplaces: string[];  // Audible: extra marketplaces synced besides `locale`
+                                     // (lowercase country codes); [] for other providers
 };
 ```
 
@@ -195,8 +199,42 @@ type AccountView = {
 | DELETE | `/api/v1/accounts/{id}` | `?deregister=true` also deregisters the Audible device → `204`. Books stay on disk. |
 | POST | `/api/v1/accounts/{id}/sync` | start a sync now → `202` |
 | POST | `/api/v1/accounts/{id}/clear-cooldown` | → `AccountView` |
+| POST | `/api/v1/accounts/{id}/marketplaces/probe` | no body → `MarketplaceProbe[]`. Audible only (`400` otherwise); `409 account_cooldown` during a licence cooldown or "Audible unavailable" hold; `409 conflict` while the account syncs or is already being probed; `429 rate_limited` (with `Retry-After`) within 5 minutes of the account's last probe; `502 provider_error` when the account can't be used (sign-in refused). |
+| PUT | `/api/v1/accounts/{id}/marketplaces` | `{marketplaces: string[]}` → `AccountView` |
 
 `{id}` is URL-encoded (Audible ids contain `:`).
+
+**Marketplaces** (Audible). One sign-in works in every Audible marketplace, and each keeps
+its own library. `PUT …/marketplaces` replaces the extra marketplaces the account syncs:
+codes are matched case-insensitively, and unknown codes, the account's own marketplace
+and repeats are dropped, so read the stored list back from the response. A marketplace
+another account of the same login already syncs (as its own or as an extra) is refused
+with `409 conflict`, naming that account, and nothing is saved. `[]` returns the account
+to its own marketplace. Other providers' accounts have no marketplaces: `400
+invalid_input`, whatever the body. The next sync reads the new list. **A newly added
+marketplace's titles are existing library** (back-fill), not new purchases: only titles
+that appear there after its first complete scan are. **A marketplace that is removed makes
+its books unavailable (absent) after the next complete sync**, so the UI warns before
+saving a removal; added again later, it starts over as new.
+
+`…/marketplaces/probe` asks each other marketplace once (one library request each, spaced
+by 250 ms; no retries) and saves nothing. Call it only when the user asks. While it runs it
+holds the account's sync slot, so the account shows `syncing: true`.
+
+```ts
+type MarketplaceProbe = {
+  countryCode: string;            // lowercase
+  name: string;                   // "United Kingdom"
+  outcome: 'already_scanned'      // the account's own, or already synced by it (not asked)
+         | 'scanned_by_another_account'   // see claimedBy (not asked)
+         | 'titles_found' | 'empty'
+         | 'failed';              // couldn't be asked: says nothing about what is there
+  titleCount: number | null;      // when the marketplace reported one
+  claimedBy: string | null;       // for scanned_by_another_account
+  error: string | null;           // for failed
+  canAdd: boolean;                // titles_found or empty
+};
+```
 
 ### Sign-in flows
 
@@ -232,6 +270,15 @@ anything (a sync of it succeeds with no changes and records no history).
 `account_id`) replaces its credentials in place and keeps its settings, history and
 download records; the response is the updated `AccountView`. That is how an account with
 `authStatus: 'expired'` is repaired — the UI offers "Sign in again" with the same flow.
+Account ids match regardless of case: signing in as `Me@example.com` updates a stored
+`me@example.com` of the same provider, whose spelling stays the account's `id`. Signing in
+again to an existing Audible account with a new device registration also clears the
+account's title licence denials and lifts its customer's licence cooldown or hold (the
+throttle level is kept, so the next licence request is a single probe); it is recorded as
+an `accountAdded` history event with `data.reregistered: true`. A first sign-in (also after
+removing the account) clears nothing. Adding an Audible account in a marketplace another account of the same login
+already syncs as an extra is refused: the device-code session ends `status: 'error'` with
+the reason in `message`, the external-browser flow answers `409 conflict`.
 
 ## Books
 
@@ -254,6 +301,10 @@ type BookView = {
   outputPath: string | null;  // relative to libraryDir
   format: 'm4b' | 'mp3' | null;
   downloadedAt: string | null;
+  // A downloaded Audible book's PDF supplement (see "PDF supplements"): 'saved' (beside the
+  // book as `<file stem>.pdf`), 'none' (Audible granted a licence without a PDF link),
+  // 'failed'; null = not tried (PDFs were off, the AAX fallback, the book has none).
+  pdfStatus: 'saved' | 'none' | 'failed' | null;
   lastError: string | null;
   backoffUntil: string | null;
   wantedBy: { deviceId: string; name: string }[];   // paired devices that want it (connected mode)
@@ -283,6 +334,33 @@ the Audible back-fill. While `audible.includePlusCatalog` is off, Audible Plus t
 
 A manual download (`POST /books/{id}/download`, `/books/download`) of an `excluded` Plus
 title is allowed; automatic downloads never queue one.
+
+### PDF supplements
+
+Audible titles can come with a companion PDF. With `media.downloadSupplements` on, a
+download of a book whose library listing names one (`Books.pdf_url`) also saves the PDF
+from the download's own licence (no extra licence request) as `<file stem>.pdf` in the
+book's folder; a PDF that fails never fails the book. With `backfill.supplements` also
+on, back-fill fetches the missing PDFs of books already downloaded (queue items with
+`kind: 'supplement'`, one licence request each, paced like a book), each queued under the
+account whose back-fill asks for it. A PDF already beside the book is recorded as `saved`
+without a licence request. Turning either switch (or back-fill, or the account's
+back-fill) off removes queued PDF items; one about to start checks again first.
+
+A PDF item never takes a book's retry ladder: a licence or fetch error other than a
+throttle, a refusal or an expired sign-in is a failed PDF (`pdfStatus: 'failed'`, retried
+by back-fill at most 3 times, a day apart; one that isn't a PDF at all is not retried),
+never a `downloadFailed` event or a `failed` queue row. A manual download of a book whose
+PDF is queued turns that item into the book's download; while its PDF is being fetched
+(planning or running) the download answers `409` ("try again in a few minutes") rather
+than cancel a licence request already made.
+
+`GET /api/v1/supplements` (admin only) →
+`{ withPdf: number, saved: number, none: number, failed: number, missing: number }`:
+downloaded Audible books whose listing names a PDF, how many of those have it, have none
+on Audible's side, failed, and how many PDF back-fill would fetch (books of accounts
+back-fill serves: enabled, back-fill on, signed in, synced once). To run a pass now,
+`POST /api/v1/system/tasks/backfill/run` (it uses the saved settings).
 
 ## LibriVox shelf
 
@@ -393,7 +471,9 @@ type DevicePlanView = { plan: DownloadPlan; book: BookView };   // DownloadPlan:
   (+ `GET`/`DELETE …/{session}`), `POST /login/audible/external` (+ `…/{session}`),
   `POST /login/credentials`.
 
-Not for devices: settings (also reading them), the API key, the password, logout,
+Not for devices: Audible marketplaces (`PUT /accounts/{id}/marketplaces`, `POST …/probe`:
+a probe spends Audible library requests and no client needs it yet), settings (also reading
+them), the API key, the password, logout,
 notifications, the log, tasks, device administration and pairing codes (`/devices`,
 `/devices/pairing…`, `/devices/{id}`), the LibriVox shelf and `/login/librivox`, queue edits,
 skip / unskip / forget. Bearer requests are not CSRF-checked (no cookies). Device-only
@@ -459,6 +539,10 @@ Any authenticated caller may fetch files; the phone uses its device token.
 type QueueState = 'queued' | 'waiting' | 'planning' | 'running' | 'completed' | 'failed' | 'cancelled';
 type QueueItem = {
   id: string; bookId: string; accountId: string; provider: ProviderId;
+  // 'supplement': fetch only the PDF of a book already downloaded (PDF back-fill). It
+  // plans with one licence request and runs no pipeline. Saved/none → completed; a
+  // failed fetch leaves the queue (recorded on the book, retried by back-fill).
+  kind: 'book' | 'supplement';
   title: string; authors: string[];
   priority: 'manual' | 'new' | 'backfill';
   state: QueueState;
@@ -484,8 +568,13 @@ type QueueItem = {
 ## History
 
 ```ts
-type HistoryEvent = 'bookAdded' | 'grab' | 'download' | 'downloadFailed' | 'licenceDenied'
+type HistoryEvent = 'bookAdded' | 'grab' | 'download' | 'downloadFailed' | 'supplement' | 'licenceDenied'
   | 'licenceThrottled' | 'syncCompleted' | 'syncFailed' | 'accountAdded' | 'accountRemoved' | 'authExpired';
+// 'download' data carries `pdf: 'saved' | 'none' | 'failed' | null` (null: not asked or
+// nothing learnt). 'supplement' is a PDF back-fill item's result, data
+// `{ status, keptExisting }`; a newly saved one (`keptExisting: false`) triggers the
+// Audiobookshelf scan as a 'download' does. Notifications with `events: null` get only
+// newly saved and failed PDFs; subscribe to 'supplement' for every result.
 type HistoryItem = {
   id: number; time: string; event: HistoryEvent;
   accountId: string | null; bookId: string | null; title: string | null;
@@ -521,12 +610,16 @@ type Settings = {
     format: 'm4b' | 'mp3';
     writeSidecars: boolean;
     updateExistingTags: boolean;       // the "Update tags" task may retag earlier downloads (default true)
+    downloadSupplements: boolean;      // save Audible PDF supplements with downloads (default false)
   };
   sync: { intervalHours: number /* 1..168 */; autoDownloadNew: boolean };
   backfill: {
     enabled: boolean;
     order: 'newest_first' | 'oldest_first';
     windowStart: string | null; windowEnd: string | null;   // "HH:MM" local, both or neither
+    // Fetch the missing PDFs of downloaded Audible books once an account has no books left
+    // to back-fill; one licence each. Needs media.downloadSupplements. Default false.
+    supplements: boolean;
   };
   audible: {
     dailyLicenceCap: number;            // 1..200
@@ -546,7 +639,9 @@ type Settings = {
 type NotificationKind = 'webhook' | 'apprise' | 'audiobookshelf';
 type Notification = {
   id: number; kind: NotificationKind; name: string; enabled: boolean;
-  events: NotificationEvent[] | null;   // null for audiobookshelf (fires on 'download')
+  // null: every event (except routine 'supplement' results, see History); always null for
+  // audiobookshelf (fires on 'download' and newly saved PDFs)
+  events: NotificationEvent[] | null;
   config: WebhookConfig | AppriseConfig | AbsConfig;
   lastResult: { ok: boolean; time: string; message: string | null } | null;
 };

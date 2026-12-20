@@ -9,7 +9,7 @@ use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, Method, Uri};
 use axum::response::Response;
 use axum::{Extension, Json};
-use rust_core::providers::{DownloadPart, DownloadPlan};
+use rust_core::providers::{ChaptersFrom, DownloadPart, DownloadPlan};
 use serde::Serialize;
 
 use super::books::{hide_other_devices, view_or_404};
@@ -211,6 +211,13 @@ pub async fn device_plan(
         chapters: Vec::new(),
         join_parts: false,
         licence_throttled: false,
+        // No chapters in the plan: the delivered file's own markers stand.
+        chapters_from: ChaptersFrom::Unspecified,
+        // Already tagged on the server; nothing for the device to add.
+        acr: None,
+        locale: None,
+        // The phone gets the audio only; a saved PDF stays on the server.
+        supplement: None,
     };
     Ok(Json(DevicePlanView { plan, book }))
 }

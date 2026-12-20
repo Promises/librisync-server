@@ -4,11 +4,14 @@
 //! The queue only talks to [`Executor`], so its pacing and state transitions are
 //! tested with a fake; [`CoreExecutor`] is the real thing on top of rust-core.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use rust_core::pipeline::{self, FailureKind, MediaTools, PipelineError, PipelineJob, PipelineOutput, ProgressFn};
-use rust_core::providers::{AnyProvider, DownloadPart, DownloadPlan, ProviderId};
+use rust_core::pipeline::{
+    self, FailureKind, MediaTools, PipelineError, PipelineJob, PipelineOutput, ProgressFn, SupplementOutcome,
+};
+use rust_core::providers::{AnyProvider, DownloadPart, DownloadPlan, PlanSupplement, ProviderId};
 use rust_core::storage::Database;
 use rust_core::LibationError;
 use tokio_util::sync::CancellationToken;
@@ -55,6 +58,16 @@ pub trait Executor: Send + Sync + 'static {
         cancel: CancellationToken,
     ) -> Result<PipelineOutput, PipelineError>;
 
+    /// Save a downloaded book's PDF supplement into its folder (`<file_stem>.pdf`), from
+    /// a supplement-only plan. Never fails: problems are a `Failed` outcome.
+    async fn save_supplement(
+        &self,
+        supplement: PlanSupplement,
+        dest_dir: PathBuf,
+        file_stem: String,
+        cancel: CancellationToken,
+    ) -> SupplementOutcome;
+
     /// `ffmpeg` version string, or why it is unusable.
     async fn check_tools(&self) -> Result<String, String>;
 }
@@ -64,6 +77,10 @@ pub fn classify(err: &LibationError) -> PlanFailureKind {
     match err.error_code() {
         "license_throttled" => PlanFailureKind::Throttled,
         "license_denied" => PlanFailureKind::Denied,
+        // No downloadable asset yet (pre-order, Widevine-only; Libation 4bd7796f): back the
+        // title off like a refusal instead of retrying it every pass. Upstream's tier for
+        // this is shorter (6 h → 7 d) than our denial tier.
+        "license_asset_unavailable" => PlanFailureKind::Denied,
         "auth_expired" => PlanFailureKind::AuthExpired,
         "network" => PlanFailureKind::Unavailable,
         _ => PlanFailureKind::Other,
@@ -146,6 +163,25 @@ impl Executor for CoreExecutor {
         }
     }
 
+    async fn save_supplement(
+        &self,
+        supplement: PlanSupplement,
+        dest_dir: PathBuf,
+        file_stem: String,
+        cancel: CancellationToken,
+    ) -> SupplementOutcome {
+        let http = self.http.clone();
+        // A PDF already in the folder is kept: back-fill only asks for missing ones.
+        let save = async move { pipeline::save_supplement(&http, &supplement, &dest_dir, &file_stem, false, cancel).await };
+        match tokio::spawn(save).await {
+            Ok(outcome) => outcome,
+            Err(join) => SupplementOutcome::Failed {
+                kind: FailureKind::InvalidPlan,
+                message: format!("Saving the PDF crashed: {}", panic_text(join)),
+            },
+        }
+    }
+
     async fn check_tools(&self) -> Result<String, String> {
         let tools = self.tools.clone();
         match tokio::spawn(async move { tools.check().await }).await {
@@ -171,3 +207,15 @@ fn panic_text(e: tokio::task::JoinError) -> String {
 }
 
 pub type SharedExecutor = Arc<dyn Executor>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_title_with_no_downloadable_asset_is_backed_off_like_a_refusal() {
+        let err = LibationError::LicenseAssetUnavailable { reason: "acr:null".into() };
+        assert_eq!(err.error_code(), "license_asset_unavailable");
+        assert_eq!(classify(&err), PlanFailureKind::Denied);
+    }
+}

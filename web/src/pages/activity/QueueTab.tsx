@@ -108,6 +108,11 @@ export function QueueTab() {
                 <Badge tone={PRIORITY[item.priority].tone} title={PRIORITY[item.priority].description}>
                   {PRIORITY[item.priority].label}
                 </Badge>
+                {item.kind === 'supplement' && (
+                  <Badge tone="info" title="Fetching the PDF supplement of a book already downloaded">
+                    PDF only
+                  </Badge>
+                )}
               </div>
             </div>
 

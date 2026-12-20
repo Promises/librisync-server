@@ -113,6 +113,11 @@ pub async fn wanted(
     Ok(Json(WantedPage { page: Page { total, page: q.page, page_size: q.page_size, items }, estimate }))
 }
 
+/// `GET /supplements`: the PDF supplements of downloaded Audible books.
+pub async fn supplements(State(app): State<AppState>) -> ApiResult<Json<backfill::SupplementSummary>> {
+    Ok(Json(backfill::supplement_summary(&app).await?))
+}
+
 #[derive(Serialize)]
 pub struct BookDetail {
     #[serde(flatten)]
@@ -157,6 +162,11 @@ pub(super) fn enqueue_error(e: EnqueueError) -> ApiError {
         EnqueueError::Skipped => ApiError::conflict("The book is skipped"),
         EnqueueError::Backoff(until) => ApiError::conflict(format!("Licence backoff until {}", time::local_label(until))),
         EnqueueError::PlusExcluded => ApiError::conflict("Audible Plus catalogue titles are excluded from automatic downloads"),
+        EnqueueError::NoSupplement => ApiError::conflict("The book is not a downloaded Audible title with a PDF"),
+        EnqueueError::Busy => {
+            ApiError::conflict("This book is already in the queue, or its PDF is being fetched right now; try again in a few minutes")
+        }
+        EnqueueError::SupplementsOff => ApiError::conflict("PDF supplements are turned off"),
         EnqueueError::Db(e) => e.into(),
     }
 }

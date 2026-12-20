@@ -176,9 +176,11 @@ fn endpoint_field(kind: Kind) -> &'static str {
     }
 }
 
-/// Scheme, host and port of a URL: where its credentials end up.
+/// Scheme, host and port of a URL: where its credentials end up. An address without a
+/// scheme is read as http, as [`normalize_abs_url`] reads it.
 fn origin_of(url: &str) -> Option<(String, String, Option<u16>)> {
-    let u = url::Url::parse(url.trim()).ok()?;
+    let url = url.trim();
+    let u = if url.contains("://") { url::Url::parse(url) } else { url::Url::parse(&format!("http://{url}")) }.ok()?;
     Some((u.scheme().to_string(), u.host_str()?.to_ascii_lowercase(), u.port_or_known_default()))
 }
 
@@ -260,8 +262,10 @@ fn check_url(field: &str, url: &str) -> Result<(), ApiError> {
     }
 }
 
-/// Validate a notification and normalise its config to the typed shape.
-pub fn validate(n: &mut Notification) -> Result<(), ApiError> {
+/// Validate a notification and normalise its config to the typed shape. `stored` is the
+/// saved config being replaced, if any: an Audiobookshelf address that is unchanged from
+/// it is only cleaned of a trailing `/api` ([`saved_abs_base`]), never rewritten.
+pub fn validate(n: &mut Notification, stored: Option<&Value>) -> Result<(), ApiError> {
     if n.name.trim().is_empty() {
         return Err(ApiError::invalid_field("name", "must not be empty"));
     }
@@ -295,8 +299,9 @@ pub fn validate(n: &mut Notification) -> Result<(), ApiError> {
             serde_json::to_value(c).map_err(bad_config)?
         }
         Kind::Audiobookshelf => {
-            let c: AbsConfig = serde_json::from_value(n.config.clone()).map_err(bad_config)?;
-            check_url("config.url", &c.url)?;
+            let mut c: AbsConfig = serde_json::from_value(n.config.clone()).map_err(bad_config)?;
+            let saved = stored.and_then(|s| s.get("url")).and_then(Value::as_str);
+            c.url = abs_base(&c.url, saved).map_err(|e| ApiError::invalid_field("config.url", e))?;
             if c.api_key.trim().is_empty() {
                 return Err(ApiError::invalid_field("config.apiKey", "must not be empty"));
             }
@@ -441,8 +446,11 @@ impl Notifier {
             .into_iter()
             .filter(|n| n.enabled)
             .filter(|n| match n.kind {
-                Kind::Audiobookshelf => item.event == "download",
-                _ => n.events.as_ref().is_none_or(|e| e.iter().any(|x| x == &item.event)),
+                Kind::Audiobookshelf => rescans_library(item),
+                _ => match &n.events {
+                    Some(events) => events.iter().any(|x| x == &item.event),
+                    None => sent_by_default(item),
+                },
             })
             .collect();
         if targets.is_empty() {
@@ -594,6 +602,36 @@ impl Notifier {
     }
 }
 
+/// A `supplement` event's status and whether it kept a PDF already there.
+fn supplement_result(item: &HistoryItem) -> (Option<&str>, bool) {
+    let data = item.data.as_ref();
+    let status = data.and_then(|d| d.get("status")).and_then(Value::as_str);
+    let kept = data.and_then(|d| d.get("keptExisting")).and_then(Value::as_bool).unwrap_or(false);
+    (status, kept)
+}
+
+/// Events that put new files in the library, so Audiobookshelf should scan: a book, or
+/// a PDF newly saved beside a book downloaded earlier (ABS adds it to that book as its
+/// ebook). A PDF that was already there changes nothing.
+fn rescans_library(item: &HistoryItem) -> bool {
+    match item.event.as_str() {
+        "download" => true,
+        "supplement" => supplement_result(item) == (Some("saved"), false),
+        _ => false,
+    }
+}
+
+/// What a notification that picked no events (`events: null`, "everything") is sent.
+/// Every event, except the PDF back-fill's routine results: one per downloaded book, so
+/// "Audible has no PDF for …" and "already in its folder" would bury the rest. A newly
+/// saved or failed PDF is still sent; subscribing to `supplement` explicitly sends all.
+fn sent_by_default(item: &HistoryItem) -> bool {
+    match item.event.as_str() {
+        "supplement" => matches!(supplement_result(item), (Some("saved"), false) | (Some("failed"), _)),
+        _ => true,
+    }
+}
+
 fn event_title(event: &str) -> &'static str {
     match event {
         "test" => "Test",
@@ -601,6 +639,7 @@ fn event_title(event: &str) -> &'static str {
         "grab" => "Downloading",
         "download" => "Downloaded",
         "downloadFailed" => "Download failed",
+        "supplement" => "PDF supplement",
         "licenceDenied" => "Licence denied",
         "licenceThrottled" => "Licence throttled",
         "syncCompleted" => "Sync completed",
@@ -642,6 +681,94 @@ async fn message_for(app: &App, item: &HistoryItem) -> Message {
     Message { event_type: item.event.clone(), message: item.message.clone(), account, book }
 }
 
+/// Path segments of Audiobookshelf's web client. A URL copied from the browser carries
+/// one (`/library/<id>/bookshelf`), and everything from it on is not part of the server's
+/// base address.
+const ABS_CLIENT_ROUTES: [&str; 10] =
+    ["library", "item", "collection", "playlist", "author", "series", "audiobook", "config", "login", "account"];
+
+const INVALID_ABS_URL: &str = "must be an http(s) address, for example http://localhost:13378 or https://abs.example.com";
+
+/// The Audiobookshelf base URL in what someone entered: surrounding space, query and
+/// fragment dropped; `http://` added to a bare `host:port`; the API root (`/api…`) or a
+/// browser route (`/library/…`, `/item/…`, …) cut off, keeping a reverse-proxy prefix
+/// (`/audiobookshelf`) and any `user:password@`; no trailing slash. Otherwise `…/api`
+/// became `…/api/api/libraries` and a bare 404. Port of Libation's
+/// `AudiobookshelfApiService.NormalizeServerUrl` (a6d637c7).
+///
+/// Only for a newly entered address: a saved one that works may have a proxy prefix that
+/// happens to be a route name (`/library`), which this would cut. See [`abs_base`].
+pub fn normalize_abs_url(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("enter the Audiobookshelf server address".into());
+    }
+    let with_scheme = if trimmed.contains("://") { trimmed.to_string() } else { format!("http://{trimmed}") };
+    let mut u = parse_http_url(&with_scheme)?;
+    let prefix: Vec<String> = u
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .take_while(|segment| {
+            !(segment.eq_ignore_ascii_case("api") || ABS_CLIENT_ROUTES.iter().any(|r| r.eq_ignore_ascii_case(segment)))
+        })
+        .map(str::to_string)
+        .collect();
+    u.set_query(None);
+    u.set_fragment(None);
+    u.set_path(&prefix.join("/"));
+    Ok(u.as_str().trim_end_matches('/').to_string())
+}
+
+/// A saved Audiobookshelf address as it was saved, minus a trailing `/api` or
+/// `/api/libraries…` (requests append `/api/…` themselves, so such an address never
+/// worked) and a trailing slash. Nothing else is rewritten: addresses saved before
+/// [`normalize_abs_url`] existed keep working exactly as they did.
+pub fn saved_abs_base(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    parse_http_url(trimmed)?;
+    let base = trimmed.trim_end_matches('/');
+    if base.contains(['?', '#']) {
+        return Ok(base.to_string());
+    }
+    let path_start = base.find("://").map_or(0, |i| i + 3);
+    let Some(path_at) = base[path_start..].find('/').map(|i| path_start + i) else {
+        return Ok(base.to_string());
+    };
+    // (index of the '/' before the segment, segment)
+    let mut segments = Vec::new();
+    let mut at = path_at;
+    for segment in base[path_at + 1..].split('/') {
+        segments.push((at, segment));
+        at += segment.len() + 1;
+    }
+    if let Some(i) = segments.iter().rposition(|(_, s)| s.eq_ignore_ascii_case("api")) {
+        let next = segments.get(i + 1).map(|(_, s)| *s);
+        if next.is_none_or(|n| n.eq_ignore_ascii_case("libraries")) {
+            return Ok(base[..segments[i].0].trim_end_matches('/').to_string());
+        }
+    }
+    Ok(base.to_string())
+}
+
+/// The base to use for an Audiobookshelf address `url` given the saved one: unchanged
+/// from what was saved → [`saved_abs_base`]; newly entered → [`normalize_abs_url`].
+pub fn abs_base(url: &str, saved: Option<&str>) -> Result<String, String> {
+    if saved.is_some_and(|s| s.trim() == url.trim()) {
+        saved_abs_base(url)
+    } else {
+        normalize_abs_url(url)
+    }
+}
+
+fn parse_http_url(url: &str) -> Result<url::Url, String> {
+    url::Url::parse(url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty()))
+        .ok_or_else(|| INVALID_ABS_URL.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AbsLibrary {
     pub id: String,
@@ -649,21 +776,41 @@ pub struct AbsLibrary {
     pub folders: Vec<String>,
 }
 
-pub async fn abs_libraries(http: &reqwest::Client, url: &str, api_key: &str) -> Result<Vec<AbsLibrary>, String> {
-    let base = url.trim_end_matches('/');
+/// Why a request to Audiobookshelf at `base` didn't get through, saying what to check.
+fn abs_unreachable(base: &str, e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        format!("Timed out connecting to Audiobookshelf at {base}. Check the server address and that the server is running")
+    } else {
+        format!("Could not reach Audiobookshelf at {base}. Check the server address, the network, and that the server is running ({e})")
+    }
+}
+
+/// An HTTP error from Audiobookshelf at `base`. A 404 almost always means the address
+/// isn't the server's base URL.
+fn abs_status_error(base: &str, status: reqwest::StatusCode) -> String {
+    if status == reqwest::StatusCode::NOT_FOUND {
+        format!("Audiobookshelf answered HTTP 404 at {base}: is that the server's address (as you open it in a browser, without /library/…)?")
+    } else {
+        format!("Audiobookshelf at {base} answered HTTP {}", status.as_u16())
+    }
+}
+
+/// The libraries of the Audiobookshelf server at `base` (resolved by [`abs_base`]).
+pub async fn abs_libraries(http: &reqwest::Client, base: &str, api_key: &str) -> Result<Vec<AbsLibrary>, String> {
+    let base = base.trim_end_matches('/');
     let resp = http
         .get(format!("{base}/api/libraries"))
         .bearer_auth(api_key)
         .timeout(TIMEOUT)
         .send()
         .await
-        .map_err(|e| format!("Could not reach Audiobookshelf: {e}"))?;
+        .map_err(|e| abs_unreachable(base, &e))?;
     let status = resp.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         return Err("Audiobookshelf rejected the API key".into());
     }
     if !status.is_success() {
-        return Err(format!("Audiobookshelf answered HTTP {}", status.as_u16()));
+        return Err(abs_status_error(base, status));
     }
     let body: Value = resp.json().await.map_err(|e| format!("Unexpected Audiobookshelf response: {e}"))?;
     let libs = body.get("libraries").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -689,27 +836,141 @@ pub async fn abs_libraries(http: &reqwest::Client, url: &str, api_key: &str) -> 
 
 async fn abs_scan(http: &reqwest::Client, n: &Notification) -> Result<String, String> {
     let c: AbsConfig = serde_json::from_value(n.config.clone()).map_err(|e| e.to_string())?;
-    let base = c.url.trim_end_matches('/');
+    // A saved address is used as saved; one from before addresses were normalised may
+    // still carry a pasted `/api`, which never worked.
+    let base = saved_abs_base(&c.url).map_err(|e| format!("Audiobookshelf server address {e}"))?;
     let resp = http
         .post(format!("{base}/api/libraries/{}/scan", urlencoding::encode(&c.library_id)))
         .bearer_auth(&c.api_key)
         .timeout(TIMEOUT)
         .send()
         .await
-        .map_err(|e| format!("Could not reach Audiobookshelf: {e}"))?;
+        .map_err(|e| abs_unreachable(&base, &e))?;
     let status = resp.status();
     if status.is_success() {
         Ok("Library scan started".into())
     } else if status == reqwest::StatusCode::FORBIDDEN {
         Err("Audiobookshelf refused the scan (the API key's user must be an admin)".into())
     } else {
-        Err(format!("Audiobookshelf answered HTTP {}", status.as_u16()))
+        Err(abs_status_error(&base, status))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Libation's `AudiobookshelfServerUrlTests` cases (a6d637c7).
+    #[test]
+    fn abs_addresses_are_normalised_to_the_server_base() {
+        for (input, expected) in [
+            ("http://localhost:13378", "http://localhost:13378"),
+            ("http://localhost:13378/", "http://localhost:13378"),
+            ("https://abs.example.com", "https://abs.example.com"),
+            ("https://abs.example.com/", "https://abs.example.com"),
+            ("localhost:13378", "http://localhost:13378"),
+            ("http://localhost:13378/audiobookshelf", "http://localhost:13378/audiobookshelf"),
+            ("http://localhost:13378/audiobookshelf/", "http://localhost:13378/audiobookshelf"),
+            ("http://localhost:13378/library/abc-123", "http://localhost:13378"),
+            ("http://localhost:13378/library/abc-123/bookshelf", "http://localhost:13378"),
+            ("http://localhost:13378/audiobookshelf/library/abc-123", "http://localhost:13378/audiobookshelf"),
+            ("http://localhost:13378/audiobookshelf/library/abc-123/bookshelf", "http://localhost:13378/audiobookshelf"),
+            ("https://abs.example.com/item/book-id", "https://abs.example.com"),
+            ("https://abs.example.com/collection/col-id", "https://abs.example.com"),
+            ("https://abs.example.com/playlist/pl-id", "https://abs.example.com"),
+            ("https://abs.example.com/author/au-id", "https://abs.example.com"),
+            ("https://abs.example.com/series/se-id", "https://abs.example.com"),
+            ("https://abs.example.com/config", "https://abs.example.com"),
+            ("https://abs.example.com/login", "https://abs.example.com"),
+            ("https://abs.example.com/account", "https://abs.example.com"),
+            ("http://localhost:13378/api", "http://localhost:13378"),
+            ("http://localhost:13378/api/", "http://localhost:13378"),
+            ("http://localhost:13378/api/libraries", "http://localhost:13378"),
+            ("http://localhost:13378/audiobookshelf/api/libraries", "http://localhost:13378/audiobookshelf"),
+            ("http://localhost:13378/library/abc?foo=bar", "http://localhost:13378"),
+            ("http://localhost:13378/library/abc#section", "http://localhost:13378"),
+            ("  http://localhost:13378/library/abc  ", "http://localhost:13378"),
+            ("http://abs:80", "http://abs"),
+        ] {
+            assert_eq!(normalize_abs_url(input).as_deref(), Ok(expected), "{input:?}");
+        }
+        for bad in ["", "   ", "ftp://localhost:13378", "http://"] {
+            assert!(normalize_abs_url(bad).is_err(), "{bad:?}");
+        }
+        // Credentials in the address are kept.
+        assert_eq!(
+            normalize_abs_url("https://me:secret@abs.example.com/abs/api/libraries").as_deref(),
+            Ok("https://me:secret@abs.example.com/abs")
+        );
+    }
+
+    /// A saved address is used as it was saved: only a trailing `/api…` (which never
+    /// worked) is cut. A proxy prefix that looks like a browser route stays.
+    #[test]
+    fn saved_abs_addresses_are_not_rewritten() {
+        for (saved, expected) in [
+            ("http://nas:13378/", "http://nas:13378"),
+            ("http://nas/library", "http://nas/library"),
+            ("http://nas/library/", "http://nas/library"),
+            ("https://u:p@nas/Item/abs", "https://u:p@nas/Item/abs"),
+            ("http://nas/api/abs", "http://nas/api/abs"),
+            ("http://nas/abs/api", "http://nas/abs"),
+            ("http://nas/abs/API/", "http://nas/abs"),
+            ("http://nas/abs/api/libraries", "http://nas/abs"),
+            ("http://nas/api", "http://nas"),
+        ] {
+            assert_eq!(saved_abs_base(saved).as_deref(), Ok(expected), "{saved:?}");
+        }
+        assert!(saved_abs_base("nas:13378").is_err());
+        // Unchanged from the saved copy: kept; newly entered: normalised.
+        assert_eq!(abs_base("http://nas/library", Some("http://nas/library")).as_deref(), Ok("http://nas/library"));
+        assert_eq!(abs_base("http://nas/library/x/bookshelf", Some("http://nas/library")).as_deref(), Ok("http://nas"));
+        assert_eq!(abs_base("nas:13378/api", None).as_deref(), Ok("http://nas:13378"));
+
+        let mut n = Notification {
+            id: 1,
+            kind: Kind::Audiobookshelf,
+            name: "ABS".into(),
+            enabled: true,
+            events: None,
+            config: json!({"url": "http://nas/library", "apiKey": "k", "libraryId": "l"}),
+            last_result: None,
+        };
+        let stored = n.config.clone();
+        validate(&mut n, Some(&stored)).unwrap();
+        assert_eq!(n.config["url"], "http://nas/library", "editing another field keeps a working address");
+        validate(&mut n, None).unwrap();
+        assert_eq!(n.config["url"], "http://nas", "a new connection's address is normalised");
+    }
+
+    fn supplement_event(status: &str, kept: bool) -> HistoryItem {
+        HistoryItem {
+            id: 1,
+            time: "2026-12-18T00:00:00Z".into(),
+            event: "supplement".into(),
+            account_id: None,
+            book_id: Some("B1".into()),
+            title: Some("Book".into()),
+            message: "m".into(),
+            data: Some(json!({ "status": status, "keptExisting": kept })),
+        }
+    }
+
+    /// PDF back-fill reports on every downloaded book; only a new PDF or a failure goes
+    /// to "every event" notifications, and only a new PDF rescans Audiobookshelf.
+    #[test]
+    fn routine_pdf_results_stay_quiet() {
+        let saved = supplement_event("saved", false);
+        let kept = supplement_event("saved", true);
+        let none = supplement_event("none", false);
+        let failed = supplement_event("failed", false);
+        assert!(sent_by_default(&saved) && sent_by_default(&failed));
+        assert!(!sent_by_default(&kept) && !sent_by_default(&none));
+        assert!(rescans_library(&saved));
+        assert!(!rescans_library(&kept) && !rescans_library(&none) && !rescans_library(&failed));
+        let download = HistoryItem { event: "download".into(), data: None, ..saved.clone() };
+        assert!(sent_by_default(&download) && rescans_library(&download));
+    }
 
     #[test]
     fn secrets_are_masked_and_restored() {
@@ -797,12 +1058,12 @@ mod tests {
             config: json!({"url": "https://example.com/hook", "method": "put"}),
             last_result: None,
         };
-        validate(&mut n).unwrap();
+        validate(&mut n, None).unwrap();
         assert_eq!(n.config["method"], "PUT");
         assert_eq!(n.config["headers"], json!([]));
 
         n.events = Some(vec!["nope".into()]);
-        assert_eq!(validate(&mut n).unwrap_err().field.as_deref(), Some("events"));
+        assert_eq!(validate(&mut n, None).unwrap_err().field.as_deref(), Some("events"));
 
         let mut n = Notification {
             kind: Kind::Apprise,
@@ -810,10 +1071,10 @@ mod tests {
             config: json!({"serverUrl": "http://apprise:8000"}),
             ..n
         };
-        assert!(validate(&mut n).is_err(), "needs a key or URLs");
+        assert!(validate(&mut n, None).is_err(), "needs a key or URLs");
         n.config = json!({"serverUrl": "ftp://apprise", "configKey": "k"});
-        assert!(validate(&mut n).is_err());
+        assert!(validate(&mut n, None).is_err());
         n.config = json!({"serverUrl": "http://apprise:8000", "configKey": "k"});
-        validate(&mut n).unwrap();
+        validate(&mut n, None).unwrap();
     }
 }

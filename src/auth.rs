@@ -402,7 +402,8 @@ pub fn same_origin(headers: &HeaderMap, forwarded_host: Option<&str>) -> bool {
 /// cooldown) and the store sign-in flows (the owner can add an account from the phone);
 /// providers, status, health, queue, history, wanted and the event stream.
 ///
-/// Not: settings, the API key, the password, notifications, logs, tasks, device
+/// Not: Audible marketplaces (a probe spends Audible requests; no device client uses
+/// them yet), settings, the API key, the password, notifications, logs, tasks, device
 /// administration and pairing codes, the LibriVox shelf, queue edits, skip/forget.
 pub fn device_may(method: &Method, path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/v1") else { return true };
@@ -650,6 +651,8 @@ mod tests {
             (Method::GET, "/api/v1/books/download"),
             (Method::PUT, "/api/v1/accounts/a1"),
             (Method::GET, "/api/v1/accounts/a1/sync"),
+            (Method::PUT, "/api/v1/accounts/a1/marketplaces"),
+            (Method::POST, "/api/v1/accounts/a1/marketplaces/probe"),
             (Method::POST, "/api/v1/queue"),
             (Method::GET, "/api/v1/nope"),
             (Method::GET, "/api/v1"),

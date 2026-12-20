@@ -726,6 +726,119 @@ async fn one_sync_queues_at_most_ten_books_as_new() {
     );
 }
 
+/// A newly ticked marketplace's existing library is back-fill, not "new purchases": its
+/// links don't count as new until the store has a baseline from an earlier sync.
+#[tokio::test]
+async fn a_newly_ticked_marketplaces_library_is_not_new_purchases() {
+    let (app, _dir) = test_app_with(Arc::new(FakeExecutor::default())).await;
+    add_account(&app, "amzn:us", "audible").await;
+    sqlx::query("UPDATE account_state SET baseline_at = ?, backfill = 0")
+        .bind(crate::time::fmt(crate::time::now() - chrono::Duration::days(1)))
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let in_store = |book: &'static str, store: &'static str| {
+        let app = app.clone();
+        async move {
+            sqlx::query(
+                "UPDATE BookAccounts SET marketplace = ? WHERE book_id = (SELECT book_id FROM Books WHERE audible_product_id = ?)",
+            )
+            .bind(store)
+            .bind(book)
+            .execute(app.core.pool())
+            .await
+            .unwrap();
+        }
+    };
+    let new_ids = |app: AppState| async move {
+        let mut ids: Vec<String> =
+            list_pending(&app.db).await.unwrap().into_iter().filter(|r| r.priority() == Priority::New).map(|r| r.book_id).collect();
+        ids.sort();
+        ids
+    };
+    let store = |code: &str, ok: bool, complete: bool| crate::sync::StoreScan { code: code.into(), ok, complete };
+
+    // First sync with UK and DE ticked: their whole libraries turn up at once. DE's scan
+    // reached its end but skipped a page, so it gets no baseline yet.
+    let started = crate::time::core_fmt(crate::time::now() - chrono::Duration::seconds(2));
+    add_book(&app, "amzn:us", "audible", "US1", "Bought at home").await;
+    for (book, code) in [("UK1", "uk"), ("UK2", "uk"), ("DE1", "de")] {
+        add_book(&app, "amzn:us", "audible", book, book).await;
+        in_store(book, code).await;
+    }
+    let first = crate::sync::PagedOutcome {
+        extra_stores: vec![store("uk", true, true), store("de", true, false)],
+        ..clean_sync(4)
+    };
+    crate::sync::finish(&app, "amzn:us", "audible", &started, &first).await.unwrap();
+    assert_eq!(new_ids(app.clone()).await, vec!["US1"], "only the home store's purchase is new");
+    assert_eq!(events(&app, "bookAdded").await.len(), 1);
+    let baselines: Vec<(String, Option<String>, i64)> =
+        sqlx::query_as("SELECT store, baseline_at, attempts FROM store_baseline ORDER BY store").fetch_all(&app.db).await.unwrap();
+    assert_eq!(baselines.iter().map(|(s, b, a)| (s.as_str(), b.is_some(), *a)).collect::<Vec<_>>(), vec![("de", false, 1), ("uk", true, 1)]);
+
+    // A later sync: a new UK purchase is new; DE still has no baseline, so its books aren't.
+    sqlx::query("UPDATE Books SET created_at = '2020-01-01 00:00:00'").execute(app.core.pool()).await.unwrap();
+    let started = crate::time::core_fmt(crate::time::now() - chrono::Duration::seconds(2));
+    for (book, code) in [("UK3", "uk"), ("DE2", "de")] {
+        add_book(&app, "amzn:us", "audible", book, book).await;
+        in_store(book, code).await;
+    }
+    let second = crate::sync::PagedOutcome {
+        extra_stores: vec![store("uk", true, true), store("de", true, true)],
+        ..clean_sync(6)
+    };
+    crate::sync::finish(&app, "amzn:us", "audible", &started, &second).await.unwrap();
+    assert_eq!(new_ids(app.clone()).await, vec!["UK3", "US1"]);
+
+    // Unticking a marketplace drops its baseline (ticked again, it starts over).
+    rust_core::storage::accounts::set_additional_marketplaces(app.core.pool(), "amzn:us", &["uk".to_string(), "de".to_string()])
+        .await
+        .unwrap();
+    let router = crate::api::router(app.clone());
+    let req = axum::http::Request::builder()
+        .method("PUT")
+        .uri("/api/v1/accounts/amzn%3Aus/marketplaces")
+        .header("x-api-key", app.api_key())
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(r#"{"marketplaces":["uk"]}"#))
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(router, req).await.unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let stores: Vec<String> = sqlx::query_scalar("SELECT store FROM store_baseline").fetch_all(&app.db).await.unwrap();
+    assert_eq!(stores, vec!["uk"]);
+}
+
+/// An extra marketplace refusing the sign-in makes the sync incomplete, labelled with the
+/// store; the account's sign-in is not marked expired.
+#[tokio::test]
+async fn an_extra_store_refusing_the_sign_in_does_not_expire_the_account() {
+    let (app, _dir) = test_app_with(Arc::new(FakeExecutor::default())).await;
+    add_account(&app, "amzn:us", "audible").await;
+    let mut outcome = crate::sync::PagedOutcome::default();
+    outcome.absorb(clean_sync(3), None);
+    let auth = rust_core::LibationError::AuthenticationFailed { message: "401".into(), account_id: None };
+    let uk = crate::sync::run_paged(
+        &crate::sync::PagePolicy::default(),
+        |_| {
+            let r = Err(crate::sync::page_error(&auth, true));
+            async move { r }
+        },
+        |_| async {},
+    )
+    .await;
+    outcome.absorb(uk, Some("uk"));
+    let started = crate::time::core_fmt(crate::time::now());
+    crate::sync::finish(&app, "amzn:us", "audible", &started, &outcome).await.unwrap();
+
+    let view = crate::accounts::get(&app, "amzn:us").await.unwrap().unwrap();
+    assert_eq!(view.auth_status, "ok");
+    assert!(events(&app, "authExpired").await.is_empty());
+    let failed = events(&app, "syncFailed").await;
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0].message.contains("UK: this marketplace did not accept the sign-in"), "{}", failed[0].message);
+}
+
 // ------------------------------------------------------------------ Audible Plus
 
 async fn mark_plus(app: &AppState, book: &str) {
@@ -881,4 +994,78 @@ async fn a_validation_failure_is_replanned_once_then_fails() {
     // A retry by hand starts the count again.
     let again = enqueue(&app, "B1", Priority::Manual, false).await.unwrap();
     assert_eq!((again.attempts, again.validation_failures), (0, 0));
+}
+
+#[tokio::test]
+async fn backfill_leaves_absent_and_undownloadable_books_alone() {
+    let (app, _dir) = test_app_with(Arc::new(FakeExecutor::default())).await;
+    add_account(&app, "chirp:1", "chirp").await;
+    for b in ["c1", "c2", "c3"] {
+        add_book(&app, "chirp:1", "chirp", b, b).await;
+    }
+    // c1 was missing from the last complete sync (a return, a lapsed Plus title); c2 is a
+    // pre-order. Either would only earn a refusal.
+    sqlx::query(
+        "UPDATE BookAccounts SET absent_from_last_scan = 1
+         WHERE book_id = (SELECT book_id FROM Books WHERE audible_product_id = 'c1')",
+    )
+    .execute(app.core.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE Books SET is_downloadable = 0 WHERE audible_product_id = 'c2'")
+        .execute(app.core.pool())
+        .await
+        .unwrap();
+    let wanted = crate::backfill::wanted_for_account(&app.db, "chirp:1", "chirp", crate::settings::BackfillOrder::NewestFirst, false, 10)
+        .await
+        .unwrap();
+    assert_eq!(wanted, vec!["c3".to_string()]);
+}
+
+#[tokio::test]
+async fn a_new_audible_registration_forgets_the_old_ones_refusals() {
+    let (app, _dir) = test_app_with(Arc::new(FakeExecutor::default())).await;
+    add_account(&app, "amzn:us", "audible").await;
+    add_account(&app, "chirp:1", "chirp").await;
+    let until = crate::time::fmt(crate::time::now() + chrono::Duration::days(3));
+    sqlx::query(
+        "INSERT INTO title_backoff (book_id, account_id, level, until, reason) VALUES
+           ('B1', 'amzn:us', 2, ?1, 'denied'), ('c1', 'chirp:1', 1, ?1, 'other account')",
+    )
+    .bind(&until)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    crate::accounts::ensure_pacing(&app.db, "amzn").await.unwrap();
+    sqlx::query("UPDATE licence_pacing SET cooldown_until = ?, cooldown_level = 2, cooldown_reason = 'throttled' WHERE pacing_key = 'amzn'")
+        .bind(&until)
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+    let forgot = crate::accounts::forget_licence_refusals(&app, "amzn:us").await.unwrap();
+    assert_eq!(forgot, crate::accounts::ForgottenRefusals { backoffs: 1, cooldown_lifted: true });
+    let left: Vec<String> = sqlx::query_scalar("SELECT book_id FROM title_backoff").fetch_all(&app.db).await.unwrap();
+    assert_eq!(left, vec!["c1".to_string()], "another account's backoff stays");
+    assert_eq!(pacing_row(&app, "amzn").await, (None, 2, None), "the cooldown is lifted, its level kept");
+
+    // The level makes the next licence request a single probe; a renewed throttle
+    // escalates from it (level 2 -> 3) instead of starting over.
+    let exec = Arc::new(FakeExecutor::default());
+    exec.plans.lock().unwrap().push_back(Err(PlanFailure { kind: PlanFailureKind::Throttled, message: "CustomerThrottled".into() }));
+    let (app, _dir) = test_app_with(exec).await;
+    add_account(&app, "amzn:us", "audible").await;
+    add_book(&app, "amzn:us", "audible", "B1", "One").await;
+    crate::accounts::ensure_pacing(&app.db, "amzn").await.unwrap();
+    sqlx::query("UPDATE licence_pacing SET cooldown_until = ?, cooldown_level = 2 WHERE pacing_key = 'amzn'")
+        .bind(&until)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    crate::accounts::forget_licence_refusals(&app, "amzn:us").await.unwrap();
+    enqueue(&app, "B1", Priority::Manual, false).await.unwrap();
+    settle(&app).await;
+    let (cooldown, level, _) = pacing_row(&app, "amzn").await;
+    assert!(cooldown.is_some());
+    assert_eq!(level, 3);
 }

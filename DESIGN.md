@@ -67,8 +67,15 @@ its own migrations, so the server can never break the app's schema or vice versa
   with the code pair until it is confirmed (10 min). No password, PKCE or URL pasting;
   2FA/CAPTCHA/CVF happen on Amazon's page. Registers with the current iPhone profile.
   Signing in again to an existing account replaces its registration; the old device is
-  then deregistered (best effort). A sign-in cancelled while a poll is in flight never
-  adds the account.
+  then deregistered (best effort). Such a **re-registration** (the account exists and the
+  device serial changed) also clears that account's title backoffs (every one is a licence
+  denial, as Libation clears `LicenseDenied` on re-registration, fb8b53cf) and lifts its
+  customer's licence cooldown and hold, recorded in history. The throttle level is kept:
+  the next licence request is a single probe and a renewed throttle doubles from where it
+  was, so signing in again is no way around a real throttle (upstream doesn't touch
+  throttle state; we lift the cooldown because the throttles seen so far were caused by
+  the registration's device profile). A first sign-in, also after removing the account,
+  clears nothing. A sign-in cancelled while a poll is in flight never adds the account.
 - **Audible, external browser (fallback).** For pre-Amazon Audible accounts (legacy
   DE/US/UK "Audible username" accounts) that device code does not cover: the UI shows the
   sign-in URL, the user signs in and pastes the final `/ap/maplanding?...` URL back. The
@@ -81,6 +88,25 @@ its own migrations, so the server can never break the app's schema or vice versa
   device. The server registers its own device through the code sign-in instead.
 - **Token refresh** is serialised per account: sync and download planning both refresh an
   expiring Audible token, under one lock, so two refreshes can never race to save.
+- **Several Audible marketplaces, one account.** Audible keeps a separate library per
+  marketplace; one sign-in works in all of them. An Audible account can be given extra
+  marketplaces to sync (`PUT /accounts/{id}/marketplaces`, the core's
+  `set_additional_marketplaces`). Other marketplaces are only asked on request
+  (`POST …/marketplaces/probe`: one library request per marketplace, spaced; refused during
+  a licence cooldown or hold, while the account syncs, and within 5 minutes of the
+  account's last probe; it holds the account's sync slot); nothing probes on a schedule. A marketplace another account of the
+  same login already syncs (the older way: one account per marketplace) is refused, so no
+  store is imported twice. A licence is requested from the store the book was found in.
+  Unticking a marketplace makes its books unavailable after the next complete sync.
+- **Account ids match regardless of case** (core migration 13; Libation 6ca78b04). A
+  sign-in under another spelling of a stored id updates that account and keeps the stored
+  spelling, which the server's tables use too. On the first start after the core merged
+  case-variant accounts, server.db's rows under a merged-away spelling (`account_state`,
+  `queue`, `downloads`, `licence_requests`, `title_backoff`, `history`, and the licence
+  pacing, store baselines) are re-pointed at the kept one (`db::repoint_merged_accounts`;
+  once, in one transaction, only for an id with exactly one case-insensitive match of the
+  same provider). If it fails, the server logs a warning and starts anyway; it is tried
+  again at the next start.
 
 ## Sync
 
@@ -90,16 +116,42 @@ attempts per page with backoff, skip a page that still fails, stop after three
 consecutive failures, cap at 500 pages. Books whose `Books.created_at` is at or after the
 sync's start are **new**.
 
+An account is synced as one unit across its stores (its home store, then each extra
+Audible marketplace), like the app's `LibrarySyncWorker`: one sync generation
+(`begin_paged_sync`), every store's pages, then `mark_absent_after_paged_sync` with the
+counts summed. A book the sync didn't see in any store is flagged **absent**
+(`BookAccounts.absent_from_last_scan`: returned, a lapsed Plus title, a pre-order the
+store no longer lists) — but only after a sync in which **every** store reached its last
+page with nothing skipped or unreadable; a store that failed would otherwise make its
+books look removed. Nothing is deleted, and the next sync that sees the book clears the
+flag. A sign-in failure in the home store (or a token refresh the store rejects) ends the
+sync and marks the account's sign-in expired. An extra store that refuses the sign-in the
+home store just accepted only stops that store; like any other store's failure it is
+reported with its country code ("UK: …") and makes the sync incomplete.
+
+Each extra store has its own **baseline** (`store_baseline`), set by its first complete
+scan (or after three that reached the end but skipped something), by the account
+baseline's rules below. Until then its books are existing library: a newly ticked
+marketplace's whole library would otherwise arrive as "new purchases" in one sync. A
+store that is unticked loses its baseline.
+
+Back-fill and new-purchase queueing skip absent and non-downloadable books: each would
+only earn a refused licence, and Audible throttles per account. A manual download is
+still allowed.
+
 The first sync of an account that reads **every page and every item** (no skipped pages,
 no unreadable items) establishes its **baseline**: everything found then is "existing
 library" (back-fill), not "new". A first sync that skipped a page sets no baseline —
 the books on that page would otherwise turn up on the next sync as "new purchases".
 After three successful but incomplete syncs the baseline is set anyway (with a history
 note): a page or item that fails every time would otherwise block every download.
-Afterwards, new books are queued at `new` priority if `autoDownloadNew` is on, but at
+Afterwards, new books (from the home store or an extra store with a baseline, downloadable,
+not absent) are queued at `new` priority if `autoDownloadNew` is on, but at
 most **10 per sync** (the most recently purchased): more than that at once is almost
 certainly library the baseline missed, not a shopping spree, so the excess is left to
-back-fill's pacing (logged, with a `syncCompleted` history note).
+back-fill's pacing (logged, with a `syncCompleted` history note). A pre-order is not
+downloadable when it first appears and is no longer new once it is released, so back-fill
+downloads it.
 
 ## Download queue
 
@@ -215,13 +267,79 @@ dots/spaces, ≤ 120 bytes). The audio file is `{title}.m4b`; MP3 output is
 `NN - Chapter Title.mp3`. Sidecars (on by default): `cover.jpg`, `desc.txt`,
 `reader.txt`, `metadata.opf`.
 
+### PDF supplements
+
+Audible titles can come with a companion PDF. Port of Libation's `DownloadPdf`
+(54485c08, 537f53d8, e97c6825, a922cfdf, 8fd3b918, 870b596d); off unless
+`media.downloadSupplements` is on.
+
+- **Where the link comes from.** Only from a download licence: the licence request asks
+  for the `pdf_url` response group and the granted licence carries a signed, expiring
+  link that needs no auth headers. The library's own `pdf_url` (`Books.pdf_url`) is only
+  the sign that a title has one; it is never fetched (Libation doesn't either). So a book
+  download asks for its PDF from the licence it already holds — no extra request — and
+  a book downloaded earlier needs one licence request of its own.
+- **With a download.** For an Audible book whose listing names a PDF, the job asks the
+  pipeline for it. After the book is in place the pipeline fetches it, keeps it only if it
+  starts with `%PDF`, and writes `<file stem>.pdf` beside the audio; a valid PDF already
+  there is kept. Whatever happens to the PDF, the book succeeds. The result goes in
+  `downloads.pdf_status` (server.db, not the core's `UserDefinedItems.pdf_status`, which
+  the core's sync rewrites): `saved`; `none` when the licence named no PDF (Audible has
+  none to give; never asked again automatically); `failed`. The AAX fallback has no
+  licence, so it records nothing (the core reports `no_licence`, never "none").
+- **Back-fill.** With `backfill.supplements` also on, an Audible account whose back-fill
+  has no books left uses its one back-fill slot for a missing PDF: a queue item of kind
+  `supplement`, queued under **that** account (never another owner of the book, which may
+  have back-fill off), planned with `{"supplement_only": true}` (one plain licence
+  request: no AAX fallback, no metadata requests; an MPEG-only title is retried as Mpeg
+  like a book's licence), then saved into the folder `downloads` records, named after the
+  audio file actually there (a title renamed since keeps its old name). It goes through
+  the dispatcher like a book, so the daily cap, spacing, cooldowns, holds and the
+  back-fill window all apply, and a refusal backs the title off as usual.
+  Candidates: downloaded, listing names a PDF, never tried or failed fewer than 3 times
+  (a day apart); never `none`, a title in backoff (Audible refused it), skipped, queued,
+  recently cancelled, absent from the last sync, or an excluded Plus title. Before any
+  licence is spent: a PDF already beside the book is recorded as `saved` (by back-fill
+  before queueing, and by the worker), a folder that is gone fails the item, and an item
+  whose PDFs, back-fill or account back-fill were turned off since is dropped (turning
+  them off also removes queued items).
+- **A PDF item fails as a PDF, never as a book.** Anything but a throttle, a refusal or
+  an expired sign-in (a 5xx or network error from the licence request — which still
+  holds the customer — a fetch error, even a panic) records a failed PDF, one of the 3
+  attempts; the row leaves the queue. No book retry ladder, no `downloadFailed`. A body
+  that isn't a PDF (the core's `NotPdf`: an error page, a ZIP, over 256 MB) uses up all
+  attempts at once: the same link would serve it again. The core bounds the fetch (256
+  MB, 10 minutes, 60 s idle); a timeout is a transient failure.
+- **A book download over a PDF item.** A manual download of a book whose PDF item hasn't
+  started turns the row into the book's (kind, priority and account in one statement, so
+  the dispatcher can't claim it in between). One that is planning or running answers
+  `409`: cancelling would waste a licence request already made, for a fetch that ends
+  within minutes.
+- **Re-downloading** a book clears its PDF record; the new download records afresh.
+- **Deliberately different from Libation.** Libation retries a carried link once with a
+  fresh licence; here an expired link is recorded as failed and back-fill fetches it later
+  with a new licence. With overwrite off Libation writes a numbered copy; one folder holds
+  one book here, so the existing PDF is kept instead. Supplements that aren't PDFs (an
+  occasional ZIP) are not saved. The phone (connected mode) is not sent the PDF.
+- **Audiobookshelf.** Nothing is uploaded: the PDF lands in the book's folder, which ABS
+  scans. A saved back-fill PDF triggers the same scan as a download (`supplement` history
+  event; not when the PDF was already there). ABS adds an ebook file found in an audiobook's folder to that item — as its
+  ebook, or as a supplementary ebook when the library's "Audiobooks only" setting is on —
+  and lists it under the item's files either way.
+
 ## Notifications ("Connect")
 
 - **Webhook:** Sonarr-style JSON `{eventType, instanceName, applicationUrl, …}`,
   configurable method, headers and per-event toggles.
 - **Apprise:** apprise-api server URL + configuration key or stateless URLs.
 - **Audiobookshelf:** URL + API key + library id; `POST /api/libraries/:id/scan` after
-  each imported book (debounced to one scan per minute).
+  each imported book (debounced to one scan per minute). A newly entered address is
+  normalised as Libation does (a6d637c7): `http://` added to a bare `host:port`, and a
+  pasted API root (`…/api`) or browser route (`…/library/<id>/bookshelf`, `/item/…`, …)
+  cut off, keeping a reverse-proxy prefix and any `user:password@`. A saved address is used
+  as saved, minus a trailing `/api…` (which never worked): a working proxy prefix that
+  looks like a route (`/library`) is never cut. Connection errors name the address and
+  what to check.
 
 Events: `test`, `bookAdded`, `grab`, `download`, `downloadFailed`, `licenceThrottled`,
 `authExpired`, `health`, `healthRestored`.
@@ -280,6 +398,11 @@ secret entered again, so a stored secret can never be redirected to another serv
   fail2ban-friendly form (`Failed login for user '<u>' from <ip>`, `Invalid API key from
   <ip>`, `Invalid device token from <ip>`, `Invalid pairing code from <ip>`, `Invalid setup
   code from <ip>`); user names are stripped of quotes and control characters first.
+- **Account ids stay out of the log.** Libro.fm and Audiobooks.com ids (and many account
+  names) are email addresses, and the log is what people paste into bug reports. Log
+  lines name an account by `logging::mask_id`: first and last character and a short
+  SHA-256 fingerprint (`m…m #3f9a1c`), enough to match lines about one account up
+  (Libation 742e58d2, 625c0f23). History and the API still show the real id.
 - Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`,
   `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`. Request
   bodies are capped at 1 MiB.

@@ -30,7 +30,10 @@ export type SystemStatus = {
   accounts: number;
   books: number;
   downloaded: number;
+  /** Book downloads waiting or under way. */
   queued: number;
+  /** PDF-only fetches (PDF back-fill) waiting or under way. */
+  queuedSupplements: number;
   /** LIBRISYNC_LOCKDOWN: changes need the web UI admin; this key/device is limited. */
   lockdown?: boolean;
   /** A Tailscale container next to the server (README "Away from home with Tailscale"). */
@@ -140,6 +143,23 @@ export type AccountView = {
   /** null for DRM-free providers. */
   dailyLicenceCap: number | null;
   authStatus: 'ok' | 'expired' | 'unknown';
+  /** Audible marketplaces synced besides `locale` (lowercase country codes); empty otherwise. */
+  additionalMarketplaces: string[];
+};
+
+/** One marketplace in an account's marketplace check. */
+export type MarketplaceProbe = {
+  countryCode: string;
+  name: string;
+  outcome: 'already_scanned' | 'scanned_by_another_account' | 'titles_found' | 'empty' | 'failed';
+  /** Titles the marketplace reports; null when it wasn't asked or gave no count. */
+  titleCount: number | null;
+  /** For `scanned_by_another_account`: the account already syncing it. */
+  claimedBy: string | null;
+  /** For `failed`: why. */
+  error: string | null;
+  /** Whether adding it is the user's to choose. */
+  canAdd: boolean;
 };
 
 export type AccountPatch = Partial<Pick<AccountView, 'enabled' | 'autoDownloadNew' | 'backfill'>>;
@@ -191,6 +211,8 @@ export type BookView = {
   outputPath: string | null;
   format: OutputFormat | null;
   downloadedAt: Timestamp | null;
+  /** A downloaded Audible book's PDF supplement; null = not tried, or the book has none. */
+  pdfStatus: PdfStatus | null;
   lastError: string | null;
   backoffUntil: Timestamp | null;
   /** Paired devices waiting for this book ("server + phone"). */
@@ -198,6 +220,20 @@ export type BookView = {
 };
 
 export type WantedBy = { deviceId: string; name: string };
+
+/** `saved`; `none` = Audible granted a licence without a PDF link; `failed`. */
+export type PdfStatus = 'saved' | 'none' | 'failed';
+
+/** GET /supplements: the PDF supplements of downloaded Audible books. */
+export type SupplementSummary = {
+  /** Downloaded Audible books whose listing names a PDF. */
+  withPdf: number;
+  saved: number;
+  none: number;
+  failed: number;
+  /** What PDF back-fill would fetch now. */
+  missing: number;
+};
 
 export type BookDetail = BookView & {
   description: string;
@@ -288,6 +324,8 @@ export type QueueStage =
 
 export type QueueItem = {
   id: string;
+  /** `supplement`: fetching a downloaded book's PDF only (PDF back-fill). */
+  kind: 'book' | 'supplement';
   bookId: string;
   accountId: string;
   provider: ProviderId;
@@ -319,6 +357,7 @@ export type HistoryEvent =
   | 'grab'
   | 'download'
   | 'downloadFailed'
+  | 'supplement'
   | 'licenceDenied'
   | 'licenceThrottled'
   | 'syncCompleted'
@@ -332,6 +371,7 @@ export const HISTORY_EVENTS: readonly HistoryEvent[] = [
   'grab',
   'download',
   'downloadFailed',
+  'supplement',
   'licenceDenied',
   'licenceThrottled',
   'syncCompleted',
@@ -382,6 +422,8 @@ export type Settings = {
     format: OutputFormat;
     writeSidecars: boolean;
     updateExistingTags: boolean;
+    /** Save Audible PDF supplements beside the book; default false. */
+    downloadSupplements: boolean;
   };
   sync: {
     /** 1..168 */
@@ -394,6 +436,8 @@ export type Settings = {
     /** "HH:MM" local; both or neither. */
     windowStart: string | null;
     windowEnd: string | null;
+    /** Fetch the missing PDFs of downloaded Audible books (one licence each); default false. */
+    supplements: boolean;
   };
   audible: {
     /** 1..200 */

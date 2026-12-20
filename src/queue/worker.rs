@@ -12,8 +12,11 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Utc};
-use rust_core::pipeline::{FailureKind, OutputFormat, PipelineError, PipelineJob, PipelineOutput, Progress, ProgressFn};
-use rust_core::providers::{DownloadPlan, ProviderId};
+use rust_core::pipeline::{
+    FailureKind, OutputFormat, PipelineError, PipelineJob, PipelineOutput, Progress, ProgressFn, SupplementOptions,
+    SupplementOutcome,
+};
+use rust_core::providers::{DownloadPlan, ProviderId, SUPPLEMENT_ONLY_OPTION};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -22,7 +25,7 @@ use crate::books;
 use crate::executor::{classify, PlanFailure, PlanFailureKind};
 use crate::history::{self, NewEvent};
 use crate::pacing;
-use crate::queue::{self, HoldKind, QueueRow, SLOT_STATES_SQL};
+use crate::queue::{self, HoldKind, ItemKind, QueueRow, SLOT_STATES_SQL};
 use crate::settings::Format;
 use crate::state::{App, AppState};
 use crate::template;
@@ -41,10 +44,71 @@ pub const MAX_VALIDATION_RETRIES: i64 = 1;
 /// The states a worker's item is in while the worker owns it.
 const ACTIVE_STATES_SQL: &str = "('planning','running')";
 
+/// What became of a book's PDF supplement, as recorded in `downloads.pdf_status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PdfStatus {
+    Saved,
+    /// Audible granted a licence without a PDF link: it has none to give.
+    None,
+    #[default]
+    Failed,
+}
+
+impl PdfStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PdfStatus::Saved => "saved",
+            PdfStatus::None => "none",
+            PdfStatus::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PdfResult {
+    pub status: PdfStatus,
+    pub error: Option<String>,
+    /// Saved: a valid PDF was already in the folder, so nothing new was written (no
+    /// Audiobookshelf rescan, no notification by default).
+    pub kept_existing: bool,
+    /// Failed in a way a retry would repeat (the store's answer isn't a PDF, or is over
+    /// the size cap): back-fill doesn't try it again.
+    pub final_failure: bool,
+}
+
+impl PdfResult {
+    pub fn failed(message: impl Into<String>) -> Self {
+        PdfResult { status: PdfStatus::Failed, error: Some(message.into()), ..Default::default() }
+    }
+}
+
+/// What to record for a supplement outcome. Nothing for a plan from the AAX fallback
+/// (`NoLicence`: no licence, so no answer about a PDF either way) or a fetch that was
+/// cancelled: back-fill can still try.
+pub fn pdf_result(outcome: &SupplementOutcome) -> Option<PdfResult> {
+    match outcome {
+        SupplementOutcome::Saved { kept_existing, .. } => {
+            Some(PdfResult { status: PdfStatus::Saved, kept_existing: *kept_existing, ..Default::default() })
+        }
+        SupplementOutcome::NoLicence => None,
+        SupplementOutcome::NotOffered => Some(PdfResult { status: PdfStatus::None, ..Default::default() }),
+        SupplementOutcome::Failed { kind: FailureKind::Cancelled, .. } => None,
+        SupplementOutcome::Failed { kind, message } => Some(PdfResult {
+            final_failure: *kind == FailureKind::NotPdf,
+            ..PdfResult::failed(message.clone())
+        }),
+    }
+}
+
 /// How an attempt ended.
 #[derive(Debug)]
 pub enum Outcome {
-    Done { output: PipelineOutput, rel_path: String, format: Format },
+    Done { output: PipelineOutput, rel_path: String, format: Format, pdf: Option<PdfResult> },
+    /// A supplement-only item (PDF back-fill) ended; `None` = nothing to record.
+    Supplement(Option<PdfResult>),
+    /// A supplement-only item that is no longer wanted (PDFs or PDF back-fill turned
+    /// off, or the account's back-fill): it leaves the queue before any licence is spent.
+    Withdrawn(String),
     /// Audible throttled the customer; the cooldown is already recorded.
     Throttled(String),
     Denied(String),
@@ -150,10 +214,42 @@ async fn execute_inner(
     };
 
     let format = settings.media.format;
-    let options = match provider {
-        ProviderId::Librofm => json!({ "format": format.as_str() }),
+    let kind = row.kind();
+    // A PDF-only item needs the folder the book was saved to; checked before a licence
+    // is spent on it.
+    let supplement_target = match kind {
+        ItemKind::Book => None,
+        ItemKind::Supplement => {
+            if let Some(why) = supplement_unwanted(app, row).await? {
+                return Ok(Outcome::Withdrawn(why));
+            }
+            match supplement_target(app, &row.book_id, &meta, &source, provider).await? {
+                Ok((dir, stem)) => {
+                    // Already there (saved by hand, or by a download whose result wasn't
+                    // recorded): nothing to ask Audible for.
+                    if rust_core::pipeline::supplement_present(&dir, &stem).await {
+                        return Ok(Outcome::Supplement(Some(PdfResult {
+                            status: PdfStatus::Saved,
+                            kept_existing: true,
+                            ..Default::default()
+                        })));
+                    }
+                    Some((dir, stem))
+                }
+                Err(message) => return Ok(Outcome::Supplement(Some(PdfResult::failed(message)))),
+            }
+        }
+    };
+    let options = match (kind, provider) {
+        (ItemKind::Supplement, _) => json!({ SUPPLEMENT_ONLY_OPTION: true }),
+        (_, ProviderId::Librofm) => json!({ "format": format.as_str() }),
         _ => json!({}),
     };
+    // Libation asks for a PDF only when the library listing names one (`DownloadPdf.Validate`).
+    let want_pdf = kind == ItemKind::Book
+        && provider == ProviderId::Audible
+        && settings.media.download_supplements
+        && books::has_supplement(&app.db, &row.book_id).await?;
 
     // --- Plan (Audible: the licence request, which is what pacing budgets) ---
     // Every Audible plan is a licence request and is recorded as one, even in the
@@ -191,6 +287,9 @@ async fn execute_inner(
             Some(Err(f)) => return plan_failure_outcome(app, row, f).await,
         },
     };
+    if let Some((dest_dir, file_stem)) = supplement_target {
+        return save_supplement(app, row, plan, dest_dir, file_stem, cancel).await;
+    }
     history::record(
         app,
         NewEvent::new("grab", format!("Downloading {}", row.title))
@@ -230,6 +329,8 @@ async fn execute_inner(
         dest_dir: app.cfg.library_dir.join(&rel),
         file_stem: template::file_stem(&values),
         write_sidecars: settings.media.write_sidecars,
+        // A PDF already in the folder (an earlier download) is kept.
+        supplement: SupplementOptions { fetch: want_pdf, overwrite: false },
     };
 
     let progress: ProgressFn = {
@@ -248,7 +349,8 @@ async fn execute_inner(
     loop {
         let err = match app.executor.run(job.clone(), progress.clone(), cancel.clone()).await {
             Ok(output) => {
-                return Ok(Outcome::Done { output, rel_path: rel.to_string_lossy().into_owned(), format });
+                let pdf = output.supplement.as_ref().and_then(pdf_result);
+                return Ok(Outcome::Done { output, rel_path: rel.to_string_lossy().into_owned(), format, pdf });
             }
             Err(e) => e,
         };
@@ -264,6 +366,161 @@ async fn execute_inner(
         }
         return Ok(pipeline_failure_outcome(err));
     }
+}
+
+/// Where a PDF-only item saves its PDF: the folder its book was saved to, and the file
+/// stem its book got. `Err` = it can't run (said why), so no licence is spent.
+async fn supplement_target(
+    app: &App,
+    book_id: &str,
+    meta: &rust_core::pipeline::BookMeta,
+    source: &str,
+    provider: ProviderId,
+) -> anyhow::Result<Result<(PathBuf, String), String>> {
+    if provider != ProviderId::Audible {
+        return Ok(Err("Only Audible books have PDF supplements".into()));
+    }
+    let rel: Option<String> = sqlx::query_scalar("SELECT output_path FROM downloads WHERE book_id = ?")
+        .bind(book_id)
+        .fetch_optional(&app.db)
+        .await?;
+    let Some(rel) = rel else { return Ok(Err("The book is not downloaded".into())) };
+    let dir = app.cfg.library_dir.join(&rel);
+    if !tokio::fs::metadata(&dir).await.is_ok_and(|m| m.is_dir()) {
+        return Ok(Err(format!("The book's folder {rel} is not in the library any more")));
+    }
+    // The name the book got when it was downloaded, not what today's title would give
+    // it (a renamed title, a changed template): the PDF must sit beside the audio.
+    let stem = match stem_on_disk(&dir).await {
+        Some(stem) => stem,
+        None => template::file_stem(&books::template_values(meta, source)),
+    };
+    Ok(Ok((dir, stem)))
+}
+
+/// Back-fill's check before it queues a PDF fetch: when a valid PDF is already beside
+/// the book, record it as saved (kept) and return `true`, so neither a licence request
+/// nor a place in the paced queue is spent on it.
+pub async fn record_present_supplement(app: &App, account_id: &str, book_id: &str) -> anyhow::Result<bool> {
+    let Some((meta, source)) = books::meta(&app.db, book_id).await? else { return Ok(false) };
+    if source != ProviderId::Audible.as_str() {
+        return Ok(false);
+    }
+    let Ok((dir, stem)) = supplement_target(app, book_id, &meta, &source, ProviderId::Audible).await? else {
+        return Ok(false);
+    };
+    if !rust_core::pipeline::supplement_present(&dir, &stem).await {
+        return Ok(false);
+    }
+    let pdf = PdfResult { status: PdfStatus::Saved, kept_existing: true, ..Default::default() };
+    let mut conn = app.db.acquire().await?;
+    record_pdf(&mut conn, book_id, &pdf, time::now()).await?;
+    drop(conn);
+    record_supplement_event(app, account_id, book_id, &meta.title, &pdf).await;
+    Ok(true)
+}
+
+/// The file stem a downloaded book has in `dir`: that of the one PDF already there
+/// (kept, as a download would keep it), else that of the one single-file audio output
+/// (`<stem>.m4b`). `None` for MP3 per chapter (`NN - Title.mp3` names no stem) or a
+/// folder that is ambiguous; the caller falls back to the template's stem then.
+pub(crate) async fn stem_on_disk(dir: &Path) -> Option<String> {
+    let mut pdfs = Vec::new();
+    let mut audio = Vec::new();
+    let mut entries = tokio::fs::read_dir(dir).await.ok()?;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || !entry.file_type().await.is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let (Some(stem), Some(ext)) = (path.file_stem(), path.extension()) else { continue };
+        let (stem, ext) = (stem.to_string_lossy().into_owned(), ext.to_string_lossy().to_ascii_lowercase());
+        match ext.as_str() {
+            "pdf" => pdfs.push(stem),
+            "m4b" | "m4a" | "mp3" | "mp4" | "aac" if !is_chapter_file(&stem) => audio.push(stem),
+            _ => {}
+        }
+    }
+    let one = |mut v: Vec<String>| (v.len() == 1).then(|| v.remove(0));
+    one(pdfs).or_else(|| one(audio))
+}
+
+/// `NN - Chapter Title`: a file of an MP3-per-chapter book.
+fn is_chapter_file(stem: &str) -> bool {
+    let digits = stem.chars().take_while(char::is_ascii_digit).count();
+    digits >= 2 && stem[digits..].starts_with(" - ")
+}
+
+/// Why a supplement-only item is no longer wanted, if it isn't: checked again right
+/// before its licence request, since the settings may have changed since it was queued.
+async fn supplement_unwanted(app: &App, row: &QueueRow) -> anyhow::Result<Option<String>> {
+    let settings = app.settings();
+    if !settings.media.download_supplements || !settings.backfill.enabled || !settings.backfill.supplements {
+        return Ok(Some("PDF back-fill is off".into()));
+    }
+    let account: Option<(bool, bool)> =
+        sqlx::query_as("SELECT COALESCE(enabled, 1), COALESCE(backfill, 1) FROM account_state WHERE account_id = ?")
+            .bind(&row.account_id)
+            .fetch_optional(&app.db)
+            .await?;
+    Ok(match account {
+        Some((true, true)) | None => None,
+        Some(_) => Some("The account's back-fill is off".into()),
+    })
+}
+
+/// The PDF-only item after its licence: save the PDF the licence links to, if any.
+async fn save_supplement(
+    app: &AppState,
+    row: &QueueRow,
+    plan: DownloadPlan,
+    dest_dir: PathBuf,
+    file_stem: String,
+    cancel: &CancellationToken,
+) -> anyhow::Result<Outcome> {
+    let Some(supplement) = plan.supplement else {
+        // A granted licence without a link (the supplement-only plan never comes from
+        // the AAX fallback): Audible has none.
+        return Ok(Outcome::Supplement(pdf_result(&SupplementOutcome::NotOffered)));
+    };
+    sqlx::query(&format!("UPDATE queue SET state = 'running' WHERE id = ? AND state IN {ACTIVE_STATES_SQL}"))
+        .bind(row.id)
+        .execute(&app.db)
+        .await?;
+    queue::publish_id(app, row.id).await;
+    let outcome = app.executor.save_supplement(supplement, dest_dir, file_stem, cancel.clone()).await;
+    if matches!(outcome, SupplementOutcome::Failed { kind: FailureKind::Cancelled, .. }) {
+        return Ok(Outcome::Cancelled);
+    }
+    Ok(Outcome::Supplement(pdf_result(&outcome)))
+}
+
+/// Record what became of a downloaded book's PDF. A failure counts an attempt (back-fill
+/// gives up after a few); a failure a retry would repeat uses them all up at once;
+/// anything else resets the count.
+async fn record_pdf(
+    conn: &mut sqlx::SqliteConnection,
+    book_id: &str,
+    pdf: &PdfResult,
+    now: DateTime<Utc>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE downloads SET pdf_status = ?1, pdf_error = ?2, pdf_checked_at = ?3,
+                pdf_attempts = CASE WHEN ?1 != 'failed' THEN 0
+                                    WHEN ?5 THEN MAX(pdf_attempts + 1, ?6)
+                                    ELSE pdf_attempts + 1 END
+         WHERE book_id = ?4",
+    )
+    .bind(pdf.status.as_str())
+    .bind(&pdf.error)
+    .bind(time::fmt(now))
+    .bind(book_id)
+    .bind(pdf.final_failure)
+    .bind(crate::backfill::MAX_PDF_ATTEMPTS)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// How a pipeline failure is handled: `PipelineError::is_retryable` failures go back
@@ -531,15 +788,29 @@ async fn min_free_space(app: &App) -> Option<u64> {
 /// (its account was removed), the worker leaves it alone.
 pub async fn finish(app: &AppState, row: &QueueRow, outcome: Outcome, user_cancel: bool) -> anyhow::Result<()> {
     let now = time::now();
+    let outcome = if row.kind() == ItemKind::Supplement { as_supplement_outcome(outcome) } else { outcome };
     match outcome {
-        Outcome::Done { output, rel_path, format } => {
+        Outcome::Supplement(pdf) => finish_supplement(app, row, pdf, now).await?,
+        Outcome::Withdrawn(why) => {
+            let removed = sqlx::query(&format!("DELETE FROM queue WHERE id = ? AND state IN {ACTIVE_STATES_SQL}"))
+                .bind(row.id)
+                .execute(&app.db)
+                .await?
+                .rows_affected();
+            if removed > 0 {
+                tracing::info!("Dropped the PDF fetch for {}: {why}", row.title);
+                app.hub.publish("queueRemoved", &json!({ "id": row.id.to_string() }));
+            }
+        }
+        Outcome::Done { output, rel_path, format, pdf } => {
             let mut tx = app.db.begin().await?;
             sqlx::query(
                 "INSERT INTO downloads (book_id, account_id, provider, output_path, format, total_bytes, audio_files, downloaded_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(book_id) DO UPDATE SET account_id = excluded.account_id, provider = excluded.provider,
                    output_path = excluded.output_path, format = excluded.format, total_bytes = excluded.total_bytes,
-                   audio_files = excluded.audio_files, downloaded_at = excluded.downloaded_at, tags_version = 0",
+                   audio_files = excluded.audio_files, downloaded_at = excluded.downloaded_at, tags_version = 0,
+                   pdf_status = NULL, pdf_attempts = 0, pdf_checked_at = NULL, pdf_error = NULL",
             )
             .bind(&row.book_id)
             .bind(&row.account_id)
@@ -551,6 +822,9 @@ pub async fn finish(app: &AppState, row: &QueueRow, outcome: Outcome, user_cance
             .bind(time::fmt(now))
             .execute(&mut *tx)
             .await?;
+            if let Some(pdf) = &pdf {
+                record_pdf(&mut tx, &row.book_id, pdf, now).await?;
+            }
             let moved = sqlx::query(&format!(
                 "UPDATE queue SET state = 'completed', finished_at = ?, error = NULL, waiting_reason = NULL
                  WHERE id = ? AND state IN {ACTIVE_STATES_SQL}"
@@ -577,6 +851,7 @@ pub async fn finish(app: &AppState, row: &QueueRow, outcome: Outcome, user_cance
                         "bytes": output.total_bytes,
                         "files": output.audio_files.len(),
                         "chapters": output.chapter_count,
+                        "pdf": pdf.as_ref().map(|p| p.status.as_str()),
                     })),
             )
             .await;
@@ -714,6 +989,83 @@ pub async fn finish(app: &AppState, row: &QueueRow, outcome: Outcome, user_cance
         }
     }
     Ok(())
+}
+
+/// A PDF-only item's outcome. A PDF never takes the book's retry ladder: whatever ended
+/// the attempt other than a throttle, a refusal or an expired sign-in (each handled as
+/// for a book: the pacing state is already recorded) is a failed PDF, one attempt of
+/// [`crate::backfill::MAX_PDF_ATTEMPTS`], a day apart. No `downloadFailed` event, and
+/// the row never stays `failed`.
+fn as_supplement_outcome(outcome: Outcome) -> Outcome {
+    match outcome {
+        o @ (Outcome::Supplement(_)
+        | Outcome::Withdrawn(_)
+        | Outcome::Throttled(_)
+        | Outcome::Denied(_)
+        | Outcome::AuthExpired(_)
+        | Outcome::Cancelled) => o,
+        Outcome::Unavailable { message, .. }
+        | Outcome::Halt { message, .. }
+        | Outcome::Invalid(message)
+        | Outcome::Failed { message, .. } => Outcome::Supplement(Some(PdfResult::failed(message))),
+        Outcome::Done { .. } => Outcome::Supplement(Some(PdfResult::failed("a PDF fetch ran a book download"))),
+    }
+}
+
+/// A PDF-only item ended. Saved or "none": the item completes. Failed: it leaves the
+/// queue (back-fill tries again later, a few times). Each is one history event.
+async fn finish_supplement(app: &AppState, row: &QueueRow, pdf: Option<PdfResult>, now: DateTime<Utc>) -> anyhow::Result<()> {
+    let mut tx = app.db.begin().await?;
+    if let Some(pdf) = &pdf {
+        record_pdf(&mut tx, &row.book_id, pdf, now).await?;
+    }
+    let failed = pdf.as_ref().is_some_and(|p| p.status == PdfStatus::Failed);
+    if failed {
+        sqlx::query(&format!("DELETE FROM queue WHERE id = ? AND state IN {ACTIVE_STATES_SQL}"))
+            .bind(row.id)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        sqlx::query(&format!(
+            "UPDATE queue SET state = 'completed', finished_at = ?, error = NULL, waiting_reason = NULL
+             WHERE id = ? AND state IN {ACTIVE_STATES_SQL}"
+        ))
+        .bind(time::fmt(now))
+        .bind(row.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    if failed {
+        app.hub.publish("queueRemoved", &json!({ "id": row.id.to_string() }));
+    } else {
+        queue::publish_id(app, row.id).await;
+    }
+    let Some(pdf) = pdf else { return Ok(()) };
+    record_supplement_event(app, &row.account_id, &row.book_id, &row.title, &pdf).await;
+    Ok(())
+}
+
+/// The `supplement` history event for a PDF result.
+async fn record_supplement_event(app: &App, account_id: &str, book_id: &str, title: &str, pdf: &PdfResult) {
+    let error = pdf.error.clone();
+    let message = match pdf.status {
+        PdfStatus::Saved if pdf.kept_existing => format!("The PDF of {title} is already in its folder"),
+        PdfStatus::Saved => format!("Saved the PDF of {title}"),
+        PdfStatus::None => format!("Audible has no PDF for {title}"),
+        PdfStatus::Failed if pdf.final_failure => {
+            format!("Could not save the PDF of {title}: {} (not retried)", error.unwrap_or_default())
+        }
+        PdfStatus::Failed => format!("Could not save the PDF of {title}: {}", error.unwrap_or_default()),
+    };
+    history::record(
+        app,
+        NewEvent::new("supplement", message)
+            .account(account_id)
+            .book(book_id, title)
+            .data(json!({ "status": pdf.status.as_str(), "keptExisting": pdf.kept_existing })),
+    )
+    .await;
 }
 
 async fn wait_for_retry(
