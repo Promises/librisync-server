@@ -10,6 +10,8 @@ pub mod worker;
 
 #[cfg(test)]
 mod flow_tests;
+#[cfg(test)]
+mod supplement_tests;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -84,6 +86,32 @@ impl QueueState {
     }
 }
 
+/// What a queue row does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ItemKind {
+    /// Download the book.
+    Book,
+    /// Fetch the PDF supplement of a book already downloaded (back-fill). One licence
+    /// request, paced like a book's; no pipeline.
+    Supplement,
+}
+
+impl ItemKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ItemKind::Book => "book",
+            ItemKind::Supplement => "supplement",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "supplement" => ItemKind::Supplement,
+            _ => ItemKind::Book,
+        }
+    }
+}
+
 /// States that occupy a book's single queue slot.
 pub const SLOT_STATES_SQL: &str = "('queued','waiting','planning','running','failed')";
 
@@ -107,11 +135,16 @@ pub struct QueueRow {
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
+    /// [`ItemKind`] as stored.
+    pub kind: String,
 }
 
 impl QueueRow {
     pub fn priority(&self) -> Priority {
         Priority::from_i64(self.priority)
+    }
+    pub fn kind(&self) -> ItemKind {
+        ItemKind::parse(&self.kind)
     }
     pub fn state(&self) -> QueueState {
         QueueState::parse(&self.state)
@@ -126,6 +159,7 @@ impl QueueRow {
 #[serde(rename_all = "camelCase")]
 pub struct QueueItem {
     pub id: String,
+    pub kind: ItemKind,
     pub book_id: String,
     pub account_id: String,
     pub provider: String,
@@ -382,6 +416,7 @@ pub fn to_item(row: &QueueRow, rt: &Runtime) -> QueueItem {
     let p = progress.as_ref().filter(|_| active);
     QueueItem {
         id: row.id.to_string(),
+        kind: row.kind(),
         book_id: row.book_id.clone(),
         account_id: row.account_id.clone(),
         provider: row.provider.clone(),
@@ -409,7 +444,7 @@ pub fn to_item(row: &QueueRow, rt: &Runtime) -> QueueItem {
     }
 }
 
-const COLUMNS: &str = "id, book_id, account_id, provider, title, authors, priority, state, force, waiting_reason, not_before, attempts, validation_failures, error, created_at, started_at, finished_at";
+const COLUMNS: &str = "id, book_id, account_id, provider, title, authors, priority, state, force, waiting_reason, not_before, attempts, validation_failures, error, created_at, started_at, finished_at, kind";
 
 pub async fn get(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<QueueRow>> {
     sqlx::query_as::<_, QueueRow>(&format!("SELECT {COLUMNS} FROM queue WHERE id = ?"))
@@ -480,6 +515,13 @@ pub enum EnqueueError {
     PlusExcluded,
     /// The owning Audible account is cooling down and the request wasn't forced.
     Cooldown(DateTime<Utc>),
+    /// A PDF was asked for a book that isn't a downloaded Audible title with one.
+    NoSupplement,
+    /// The book already has a queue item (a PDF fetch never displaces it), or its PDF is
+    /// being fetched right now (a book download waits for that to end).
+    Busy,
+    /// PDFs, back-fill or PDF back-fill are off.
+    SupplementsOff,
     Db(sqlx::Error),
 }
 
@@ -500,6 +542,9 @@ impl EnqueueError {
             EnqueueError::Backoff(_) => "backoff".into(),
             EnqueueError::PlusExcluded => "plus_excluded".into(),
             EnqueueError::Cooldown(_) => "account_cooldown".into(),
+            EnqueueError::NoSupplement => "no_supplement".into(),
+            EnqueueError::Busy => "queued".into(),
+            EnqueueError::SupplementsOff => "supplements_off".into(),
             EnqueueError::Db(_) => "internal".into(),
         }
     }
@@ -511,6 +556,139 @@ struct OwnerRow {
     cooldown_until: Option<String>,
     auth_status: String,
     enabled: bool,
+}
+
+impl OwnerRow {
+    fn cooling(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.cooldown_until.as_deref().and_then(time::parse).filter(|u| *u > now)
+    }
+}
+
+/// The account a book is downloaded through: signed in, enabled and not cooling down,
+/// if possible.
+async fn pick_owner(pool: &SqlitePool, book_id: &str, now: DateTime<Utc>) -> sqlx::Result<Option<OwnerRow>> {
+    let owners: Vec<OwnerRow> = sqlx::query_as(
+        "SELECT a.account_id, p.cooldown_until, COALESCE(s.auth_status, 'unknown') AS auth_status,
+                COALESCE(s.enabled, 1) AS enabled
+         FROM core.BookAccounts ba
+         JOIN core.Books b ON b.book_id = ba.book_id
+         JOIN core.Accounts a ON a.account_id = ba.account
+         LEFT JOIN account_state s ON s.account_id = a.account_id
+         LEFT JOIN licence_pacing p ON p.pacing_key = s.pacing_key
+         WHERE b.audible_product_id = ? AND ba.is_deleted = 0
+           AND COALESCE(a.provider, 'audible') = COALESCE(b.source, 'audible')
+         ORDER BY a.account_id",
+    )
+    .bind(book_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(owners
+        .into_iter()
+        .min_by_key(|o| (o.auth_status == "expired", o.cooling(now).is_some(), !o.enabled)))
+}
+
+/// The book's authors as the queue row's JSON list.
+async fn authors_json(pool: &SqlitePool, book_id: &str) -> sqlx::Result<String> {
+    let authors: Vec<String> = sqlx::query_scalar(
+        "SELECT c.name FROM core.BookContributors bc
+         JOIN core.Contributors c ON c.contributor_id = bc.contributor_id
+         JOIN core.Books b ON b.book_id = bc.book_id
+         WHERE b.audible_product_id = ? AND bc.role = 1 ORDER BY bc.\"order\"",
+    )
+    .bind(book_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(serde_json::to_string(&authors).unwrap_or_else(|_| "[]".into()))
+}
+
+/// Queue the fetch of a downloaded Audible book's PDF supplement (back-fill priority,
+/// paced like a download) under `account_id`, the account whose back-fill asks for it:
+/// its back-fill slot is the one the item occupies, so another account's opt-out is
+/// never spent and one account's slot can't fill up with items queued elsewhere.
+/// Refused unless PDFs and PDF back-fill are on, the account owns the book and has
+/// back-fill on, the book is downloaded, its library entry names a supplement, and it is
+/// free: not queued, skipped or in title backoff (a title Audible refused is not asked
+/// again for its PDF; Libation 8fd3b918).
+pub async fn enqueue_supplement(app: &App, book_id: &str, account_id: &str) -> Result<QueueRow, EnqueueError> {
+    let pool = &app.db;
+    let now = time::now();
+    let settings = app.settings();
+    if !settings.media.download_supplements || !settings.backfill.enabled || !settings.backfill.supplements {
+        return Err(EnqueueError::SupplementsOff);
+    }
+    let book: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT title, COALESCE(source, 'audible'), pdf_url FROM core.Books WHERE audible_product_id = ?",
+    )
+    .bind(book_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((title, provider, pdf_url)) = book else { return Err(EnqueueError::NotFound) };
+    let downloaded: Option<i64> = sqlx::query_scalar("SELECT 1 FROM downloads WHERE book_id = ?")
+        .bind(book_id)
+        .fetch_optional(pool)
+        .await?;
+    if provider != "audible" || pdf_url.as_deref().is_none_or(|u| u.trim().is_empty()) || downloaded.is_none() {
+        return Err(EnqueueError::NoSupplement);
+    }
+    let skipped: Option<i64> = sqlx::query_scalar("SELECT 1 FROM skips WHERE book_id = ?")
+        .bind(book_id)
+        .fetch_optional(pool)
+        .await?;
+    if skipped.is_some() {
+        return Err(EnqueueError::Skipped);
+    }
+    let backoff: Option<String> = sqlx::query_scalar("SELECT until FROM title_backoff WHERE book_id = ? AND until > ?")
+        .bind(book_id)
+        .bind(time::fmt(now))
+        .fetch_optional(pool)
+        .await?;
+    if let Some(until) = backoff.as_deref().and_then(time::parse) {
+        return Err(EnqueueError::Backoff(until));
+    }
+    if slot_for_book(pool, book_id).await?.is_some() {
+        return Err(EnqueueError::Busy);
+    }
+    let backfilling: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM core.BookAccounts ba
+         JOIN core.Books b ON b.book_id = ba.book_id
+         JOIN core.Accounts a ON a.account_id = ba.account
+         LEFT JOIN account_state s ON s.account_id = a.account_id
+         WHERE b.audible_product_id = ?1 AND ba.account = ?2 AND ba.is_deleted = 0
+           AND COALESCE(a.provider, 'audible') = 'audible'
+           AND COALESCE(s.enabled, 1) = 1 AND COALESCE(s.backfill, 1) = 1
+           AND COALESCE(s.auth_status, 'unknown') != 'expired'",
+    )
+    .bind(book_id)
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await?;
+    if backfilling.is_none() {
+        return Err(EnqueueError::NoAccount);
+    }
+    let authors = authors_json(pool, book_id).await?;
+    insert(app, book_id, account_id, &provider, &title, &authors, Priority::Backfill, false, ItemKind::Supplement).await
+}
+
+/// Take queued (not started) PDF-only items out of the queue when they are no longer
+/// wanted: PDFs, back-fill or PDF back-fill turned off, or the item's account disabled
+/// or its back-fill off. A running one finishes; the worker checks again before
+/// spending a licence on one that hasn't.
+pub async fn drop_unwanted_supplements(app: &App) -> sqlx::Result<()> {
+    let s = app.settings();
+    let all_off = !s.media.download_supplements || !s.backfill.enabled || !s.backfill.supplements;
+    let removed: Vec<(i64, String)> = sqlx::query_as(
+        "DELETE FROM queue WHERE kind = 'supplement' AND state IN ('queued','waiting')
+           AND (?1 OR account_id IN (SELECT account_id FROM account_state WHERE enabled = 0 OR backfill = 0))
+         RETURNING id, title",
+    )
+    .bind(all_off)
+    .fetch_all(&app.db)
+    .await?;
+    for (id, title) in removed {
+        tracing::info!("Removed the PDF fetch for {title} from the queue: PDF back-fill is off");
+        app.hub.publish("queueRemoved", &serde_json::json!({ "id": id.to_string() }));
+    }
+    Ok(())
 }
 
 /// Queue `book_id`. Manual requests also cover downloaded, skipped and backed-off
@@ -556,75 +734,63 @@ pub async fn enqueue(app: &App, book_id: &str, priority: Priority, force: bool) 
         }
     }
 
-    // Pick the owning account: signed in, enabled and not cooling down, if possible.
-    let owners: Vec<OwnerRow> = sqlx::query_as(
-        "SELECT a.account_id, p.cooldown_until, COALESCE(s.auth_status, 'unknown') AS auth_status,
-                COALESCE(s.enabled, 1) AS enabled
-         FROM core.BookAccounts ba
-         JOIN core.Books b ON b.book_id = ba.book_id
-         JOIN core.Accounts a ON a.account_id = ba.account
-         LEFT JOIN account_state s ON s.account_id = a.account_id
-         LEFT JOIN licence_pacing p ON p.pacing_key = s.pacing_key
-         WHERE b.audible_product_id = ? AND ba.is_deleted = 0
-           AND COALESCE(a.provider, 'audible') = COALESCE(b.source, 'audible')
-         ORDER BY a.account_id",
-    )
-    .bind(book_id)
-    .fetch_all(pool)
-    .await?;
-    let cooling = |o: &OwnerRow| {
-        o.cooldown_until
-            .as_deref()
-            .and_then(time::parse)
-            .filter(|u| *u > now)
-    };
-    let Some(owner) = owners
-        .iter()
-        .min_by_key(|o| (o.auth_status == "expired", cooling(o).is_some(), !o.enabled))
-    else {
+    let Some(owner) = pick_owner(pool, book_id, now).await? else {
         return Err(EnqueueError::NoAccount);
     };
     if priority == Priority::Manual && !force {
-        if let Some(until) = cooling(owner) {
+        if let Some(until) = owner.cooling(now) {
             return Err(EnqueueError::Cooldown(until));
         }
     }
 
-    let authors: Vec<String> = sqlx::query_scalar(
-        "SELECT c.name FROM core.BookContributors bc
-         JOIN core.Contributors c ON c.contributor_id = bc.contributor_id
-         JOIN core.Books b ON b.book_id = bc.book_id
-         WHERE b.audible_product_id = ? AND bc.role = 1 ORDER BY bc.\"order\"",
-    )
-    .bind(book_id)
-    .fetch_all(pool)
-    .await?;
-    let authors_json = serde_json::to_string(&authors).unwrap_or_else(|_| "[]".into());
+    let authors = authors_json(pool, book_id).await?;
 
     if let Some(existing) = slot_for_book(pool, book_id).await? {
         return upgrade_slot(app, existing, &owner.account_id, priority, force).await;
     }
 
+    insert(app, book_id, &owner.account_id, &provider, &title, &authors, priority, force, ItemKind::Book).await
+}
+
+/// Insert a new slot row (or, on losing a race, upgrade the winner's).
+#[allow(clippy::too_many_arguments)]
+async fn insert(
+    app: &App,
+    book_id: &str,
+    account_id: &str,
+    provider: &str,
+    title: &str,
+    authors_json: &str,
+    priority: Priority,
+    force: bool,
+    kind: ItemKind,
+) -> Result<QueueRow, EnqueueError> {
+    let pool = &app.db;
+    let now = time::now();
     let inserted = sqlx::query(
-        "INSERT INTO queue (book_id, account_id, provider, title, authors, priority, state, force, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+        "INSERT INTO queue (book_id, account_id, provider, title, authors, priority, state, force, created_at, kind)
+         VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)",
     )
     .bind(book_id)
-    .bind(&owner.account_id)
-    .bind(&provider)
-    .bind(&title)
-    .bind(&authors_json)
+    .bind(account_id)
+    .bind(provider)
+    .bind(title)
+    .bind(authors_json)
     .bind(priority.as_i64())
     .bind(force)
     .bind(time::fmt(now))
+    .bind(kind.as_str())
     .execute(pool)
     .await;
     let id = match inserted {
         Ok(r) => r.last_insert_rowid(),
         // Lost a race with another enqueue of the same book: use its row.
         Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+            if kind == ItemKind::Supplement {
+                return Err(EnqueueError::Busy);
+            }
             if let Some(existing) = slot_for_book(pool, book_id).await? {
-                return upgrade_slot(app, existing, &owner.account_id, priority, force).await;
+                return upgrade_slot(app, existing, account_id, priority, force).await;
             }
             return Err(EnqueueError::Db(sqlx::Error::Database(e)));
         }
@@ -644,6 +810,9 @@ async fn upgrade_slot(
     force: bool,
 ) -> Result<QueueRow, EnqueueError> {
     let pool = &app.db;
+    if existing.kind() == ItemKind::Supplement {
+        return supplement_to_book(app, existing, account_id, priority, force).await;
+    }
     match existing.state() {
         QueueState::Queued | QueueState::Waiting => {
             let p = existing.priority().min(priority);
@@ -673,6 +842,50 @@ async fn upgrade_slot(
             }
         }
         _ => return Ok(existing),
+    }
+    let row = get(pool, existing.id).await?.ok_or(EnqueueError::NotFound)?;
+    publish(app, &row);
+    app.queue.wake();
+    Ok(row)
+}
+
+/// A book asked for while its slot holds only a PDF fetch: the row becomes the book's
+/// download (which fetches the PDF too, when PDFs are on). Not started (or a failed one
+/// from an older version): converted, kind and priority in one statement, so the
+/// dispatcher can't claim it as a PDF fetch in between. Planning or running: `Busy`.
+/// Its licence request is in flight or spent, and cancelling it would waste that licence
+/// (Audible counts every request) for a fetch that ends within minutes anyway (bounded
+/// by the core); the book can be asked for again then.
+async fn supplement_to_book(
+    app: &App,
+    existing: QueueRow,
+    account_id: &str,
+    priority: Priority,
+    force: bool,
+) -> Result<QueueRow, EnqueueError> {
+    let pool = &app.db;
+    let converted = sqlx::query(
+        "UPDATE queue SET kind = 'book', state = 'queued', priority = ?, force = ?, account_id = ?, attempts = 0,
+                validation_failures = 0, error = NULL, not_before = NULL, waiting_reason = NULL, started_at = NULL,
+                finished_at = NULL
+         WHERE id = ? AND kind = 'supplement' AND state IN ('queued','waiting','failed')",
+    )
+    .bind(priority.as_i64())
+    .bind(force)
+    .bind(account_id)
+    .bind(existing.id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if converted == 0 {
+        // Claimed by the dispatcher (or finished) since it was read.
+        return match get(pool, existing.id).await? {
+            Some(now) if now.kind() == ItemKind::Book => Ok(now),
+            _ => Err(EnqueueError::Busy),
+        };
+    }
+    if existing.state() == QueueState::Failed && priority == Priority::Manual {
+        app.queue.clear_hold();
     }
     let row = get(pool, existing.id).await?.ok_or(EnqueueError::NotFound)?;
     publish(app, &row);

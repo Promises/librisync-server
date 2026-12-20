@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Eye, EyeOff, RefreshCw } from 'lucide-react';
-import { settingsApi } from '../../api/endpoints';
-import { keys, useBooks } from '../../api/queries';
+import { settingsApi, systemApi } from '../../api/endpoints';
+import { keys, useBooks, useSettings, useSupplements } from '../../api/queries';
 import type { Settings } from '../../api/types';
 import { BASE } from '../../base';
 import { Button } from '../../components/Button';
@@ -169,6 +169,12 @@ export function MediaSection({ draft, set, errors }: SectionProps) {
           checked={m.updateExistingTags}
           onChange={(v) => set('media', 'updateExistingTags', v)}
         />
+        <Switch
+          label="Download PDF supplements"
+          description="Save an Audible book's companion PDF in its folder, named like the book. It comes from the licence the download already requested, so it costs no extra licence. Audiobookshelf shows it as the book's ebook. A missing or broken PDF never fails the book."
+          checked={m.downloadSupplements}
+          onChange={(v) => set('media', 'downloadSupplements', v)}
+        />
       </div>
     </Card>
   );
@@ -201,6 +207,57 @@ export function SchedulingSection({ draft, set, errors }: SectionProps) {
 }
 
 // ---- Back-fill ----------------------------------------------------------------------
+
+/** PDF back-fill: the switch, what is missing, and a way to run a pass now. */
+function PdfBackfill({ draft, set }: Pick<SectionProps, 'draft' | 'set'>) {
+  const b = draft.backfill;
+  const pdfsOn = draft.media.downloadSupplements;
+  const summary = useSupplements(pdfsOn);
+  const run = useMutation({
+    mutationFn: () => systemApi.runTask('backfill'),
+    onSuccess: () => toast.success('Back-fill is running'),
+    meta: { errorTitle: 'Could not start back-fill' },
+  });
+  const s = summary.data;
+  // A pass runs with the saved settings, not this draft: offer it only when they fetch PDFs.
+  const saved = useSettings().data;
+  const savedRunsPdfs =
+    !!saved && saved.backfill.enabled && saved.backfill.supplements && saved.media.downloadSupplements;
+  const draftRunsPdfs = b.enabled && b.supplements && pdfsOn;
+  return (
+    <>
+      <Switch
+        label="Fetch the PDFs of books already downloaded"
+        description={
+          pdfsOn
+            ? "Once an Audible account has no books left to back-fill, fetch the missing PDF supplements of its downloaded books, one at a time. Each costs a licence request (the link is only in a licence) and is paced like a book. Titles Audible refused are left alone."
+            : 'Turn on "Download PDF supplements" under Media management first.'
+        }
+        checked={b.supplements}
+        disabled={!b.enabled || !pdfsOn}
+        onChange={(v) => set('backfill', 'supplements', v)}
+      />
+      {pdfsOn && s && s.withPdf > 0 && (
+        <div className={styles.inlineAction}>
+          <p className={styles.hint}>
+            {s.saved} of {s.withPdf} downloaded books with a PDF have it
+            {s.missing > 0 && `; ${s.missing} still to fetch`}
+            {s.none > 0 && `; Audible has none for ${s.none}`}
+            {s.failed > 0 && `; ${s.failed} failed`}.
+          </p>
+          {savedRunsPdfs && draftRunsPdfs && s.missing > 0 && (
+            <Button variant="secondary" size="sm" icon={<RefreshCw />} loading={run.isPending} onClick={() => run.mutate()}>
+              Run back-fill now
+            </Button>
+          )}
+          {!savedRunsPdfs && draftRunsPdfs && s.missing > 0 && (
+            <p className={styles.hint}>Save to fetch them.</p>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
 
 export function BackfillSection({ draft, set, errors }: SectionProps) {
   const b = draft.backfill;
@@ -245,6 +302,7 @@ export function BackfillSection({ draft, set, errors }: SectionProps) {
             </FormField>
           </FieldRow>
         )}
+        <PdfBackfill draft={draft} set={set} />
       </div>
     </Card>
   );

@@ -36,6 +36,8 @@ pub struct App {
     pub logins: login::Sessions,
     pub syncs: sync::Running,
     pub token_locks: crate::accounts::TokenLocks,
+    /// Marketplace probes per account (at most one every few minutes).
+    pub probes: crate::accounts::ProbeTimes,
     pub queue: Runtime,
     pub tasks: Tasks,
     pub notifier: Notifier,
@@ -109,6 +111,7 @@ impl App {
             logins: login::Sessions::default(),
             syncs: sync::Running::default(),
             token_locks: Default::default(),
+            probes: Default::default(),
             queue: Runtime::default(),
             tasks: Tasks::new(),
             executor: deps.executor,

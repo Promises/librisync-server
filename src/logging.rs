@@ -211,9 +211,37 @@ pub fn install_panic_hook() {
     }));
 }
 
+/// An account id (or name) as it may appear in a log line: its first and last character
+/// and a short fingerprint, e.g. `m…m #3f9a1c` for `me@example.com`. Libro.fm and
+/// Audiobooks.com ids are email addresses, and the log is what people paste into bug
+/// reports (Libation 742e58d2, 625c0f23). The fingerprint is a SHA-256 prefix, so lines
+/// about the same account can still be matched up without revealing it.
+pub fn mask_id(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(id.as_bytes());
+    let tag = hex::encode(&digest[..3]);
+    let chars: Vec<char> = id.chars().collect();
+    match (chars.first(), chars.last()) {
+        _ if chars.len() < 5 => format!("… #{tag}"),
+        (Some(first), Some(last)) => format!("{first}…{last} #{tag}"),
+        _ => format!("… #{tag}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masked_ids_hide_the_address_but_stay_matchable() {
+        let m = mask_id("someone@example.com");
+        assert!(!m.contains("someone") && !m.contains("example"), "{m}");
+        assert!(m.starts_with("s…m #"), "{m}");
+        assert_eq!(m, mask_id("someone@example.com"), "stable, so log lines can be correlated");
+        assert_ne!(m, mask_id("someone@example.org"));
+        assert!(!mask_id("abc").contains("abc"), "short ids show no characters at all");
+        assert!(mask_id("").starts_with("… #"));
+    }
 
     #[test]
     fn tail_filters_by_severity_and_keeps_order() {

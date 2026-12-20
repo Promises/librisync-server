@@ -1,6 +1,6 @@
 import { Ban, Download, RotateCcw, Snowflake, Trash2, Undo2 } from 'lucide-react';
 import { useAccounts, useBook, useQueue } from '../../api/queries';
-import type { BookDetail, HistoryItem } from '../../api/types';
+import type { BookDetail, BookView, HistoryItem } from '../../api/types';
 import { Badge } from '../../components/Badge';
 import { Button } from '../../components/Button';
 import { CopyButton } from '../../components/CopyButton';
@@ -26,6 +26,12 @@ import {
 import { HISTORY_EVENT, QUEUE_STAGE } from '../../lib/meta';
 import { coolingAccount, useBookActions } from './useBookActions';
 import styles from './BookDrawer.module.css';
+
+const PDF_STATUS: Record<NonNullable<BookView['pdfStatus']>, string> = {
+  saved: 'Saved beside the book',
+  none: 'Audible has none for this title',
+  failed: 'Could not be fetched; back-fill tries again',
+};
 
 export function BookDrawer({ bookId, onClose }: { bookId: string | null; onClose: () => void }) {
   const book = useBook(bookId);
@@ -163,6 +169,12 @@ function BookDetails({ book }: { book: BookDetail }) {
           <div>
             <dt>Downloaded</dt>
             <dd>{formatDateTime(book.downloadedAt)}</dd>
+          </div>
+        )}
+        {book.pdfStatus && (
+          <div>
+            <dt>PDF</dt>
+            <dd>{PDF_STATUS[book.pdfStatus]}</dd>
           </div>
         )}
       </dl>

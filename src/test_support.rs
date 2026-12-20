@@ -5,9 +5,9 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use rust_core::pipeline::{OutputFormat, PipelineError, PipelineJob, PipelineOutput, ProgressFn};
+use rust_core::pipeline::{OutputFormat, PipelineError, PipelineJob, PipelineOutput, ProgressFn, SupplementOutcome};
 use rust_core::providers::librivox::{BookRef, LibrivoxBook};
-use rust_core::providers::{DownloadPlan, ProviderId};
+use rust_core::providers::{DownloadPlan, PlanSupplement, ProviderId};
 use rust_core::storage::Database;
 use tokio_util::sync::CancellationToken;
 
@@ -30,10 +30,40 @@ pub struct FakeExecutor {
     /// Called with the book id at the start of every plan request.
     #[allow(clippy::type_complexity)]
     pub on_plan: Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>>,
+    /// Scripted PDF supplement outcomes, for pipeline runs that ask for one and for
+    /// `save_supplement`. When empty: saved if the plan has one, else not offered.
+    pub supplements: Mutex<VecDeque<SupplementOutcome>>,
+    /// The book folder of every `save_supplement` call.
+    pub supplement_calls: Mutex<Vec<std::path::PathBuf>>,
+    /// The file stem of every `save_supplement` call.
+    pub supplement_stems: Mutex<Vec<String>>,
+    /// The options of every plan request, in order.
+    pub plan_options: Mutex<Vec<serde_json::Value>>,
+    /// The supplement options of every pipeline run, in order.
+    pub run_supplement: Mutex<Vec<rust_core::pipeline::SupplementOptions>>,
+}
+
+impl FakeExecutor {
+    /// The next scripted outcome; unscripted, what the core would say for `plan`.
+    fn next_supplement(&self, plan: Option<&DownloadPlan>, dest: &std::path::Path, stem: &str) -> SupplementOutcome {
+        self.supplements.lock().ok().and_then(|mut s| s.pop_front()).unwrap_or_else(|| match plan {
+            Some(p) if p.supplement.is_none() && p.is_aax_fallback() => SupplementOutcome::NoLicence,
+            Some(p) if p.supplement.is_none() => SupplementOutcome::NotOffered,
+            _ => SupplementOutcome::Saved { path: dest.join(format!("{stem}.pdf")), bytes: 42, kept_existing: false },
+        })
+    }
+}
+
+/// A plan with a PDF supplement and nothing else (as Audible's supplement-only plan).
+pub fn supplement_plan() -> DownloadPlan {
+    DownloadPlan {
+        supplement: Some(PlanSupplement { url: "https://cds.example.invalid/c.pdf".into(), headers: Default::default() }),
+        ..DownloadPlan::default()
+    }
 }
 
 pub fn empty_plan() -> DownloadPlan {
-    DownloadPlan { parts: Vec::new(), embed_metadata: false, chapters: Vec::new(), join_parts: false, licence_throttled: false }
+    DownloadPlan::default()
 }
 
 #[async_trait]
@@ -44,10 +74,13 @@ impl Executor for FakeExecutor {
         _provider: ProviderId,
         _account: &serde_json::Value,
         book_id: &str,
-        _options: &serde_json::Value,
+        options: &serde_json::Value,
     ) -> Result<DownloadPlan, PlanFailure> {
         if let Ok(mut c) = self.plan_calls.lock() {
             c.push(book_id.to_string());
+        }
+        if let Ok(mut c) = self.plan_options.lock() {
+            c.push(options.clone());
         }
         if let Some(hook) = self.on_plan.lock().ok().as_deref().and_then(Option::as_ref) {
             hook(book_id);
@@ -59,8 +92,15 @@ impl Executor for FakeExecutor {
         if let Ok(mut c) = self.run_calls.lock() {
             c.push(job.dest_dir.clone());
         }
+        if let Ok(mut c) = self.run_supplement.lock() {
+            c.push(job.supplement);
+        }
         let next = self.runs.lock().ok().and_then(|mut r| r.pop_front()).unwrap_or(Ok(()));
         next.map(|_| PipelineOutput {
+            supplement: job
+                .supplement
+                .fetch
+                .then(|| self.next_supplement(Some(&job.plan), &job.dest_dir, &job.file_stem)),
             audio_files: vec![job.dest_dir.join(format!("{}.m4b", job.file_stem))],
             dest_dir: job.dest_dir,
             total_bytes: 1234,
@@ -68,6 +108,22 @@ impl Executor for FakeExecutor {
             chapter_count: 1,
             format: OutputFormat::M4b,
         })
+    }
+
+    async fn save_supplement(
+        &self,
+        _supplement: PlanSupplement,
+        dest_dir: std::path::PathBuf,
+        file_stem: String,
+        _cancel: CancellationToken,
+    ) -> SupplementOutcome {
+        if let Ok(mut c) = self.supplement_calls.lock() {
+            c.push(dest_dir.clone());
+        }
+        if let Ok(mut c) = self.supplement_stems.lock() {
+            c.push(file_stem.clone());
+        }
+        self.next_supplement(None, &dest_dir, &file_stem)
     }
 
     async fn check_tools(&self) -> Result<String, String> {
@@ -135,11 +191,17 @@ pub async fn test_app() -> (AppState, tempfile::TempDir) {
 
 /// A signed-in store account (fake credentials).
 pub async fn add_account(app: &AppState, id: &str, provider: &str) {
+    // An Audible id ends in its marketplace (`{customer}:{cc}`); the core refuses a
+    // second account of one login in a marketplace the first already holds.
+    let country = match id.rsplit_once(':') {
+        Some((_, cc)) if provider == "audible" && cc.len() == 2 => cc.to_string(),
+        _ => "us".to_string(),
+    };
     let json = serde_json::json!({
         "account_id": id,
         "account_name": id,
         "provider": provider,
-        "locale": { "country_code": "us" },
+        "locale": { "country_code": country },
         "identity": { "access_token": "test-token" },
     });
     rust_core::storage::accounts::save_account(app.core.pool(), id, &json.to_string())

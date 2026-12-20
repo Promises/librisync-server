@@ -20,6 +20,7 @@ import type {
   HistoryQuery,
   LogLevel,
   LogLine,
+  MarketplaceProbe,
   Notification,
   NotificationDraft,
   NotificationTestResult,
@@ -31,6 +32,7 @@ import type {
   QueuePriority,
   ScheduledTask,
   Settings,
+  SupplementSummary,
   SystemStatus,
   TaskName,
   WantedPage,
@@ -73,6 +75,10 @@ export const accountsApi = {
   sync: (id: string) => request<void>(`/accounts/${seg(id)}/sync`, { method: 'POST' }),
   clearCooldown: (id: string) =>
     request<AccountView>(`/accounts/${seg(id)}/clear-cooldown`, { method: 'POST' }),
+  probeMarketplaces: (id: string) =>
+    request<MarketplaceProbe[]>(`/accounts/${seg(id)}/marketplaces/probe`, { method: 'POST' }),
+  setMarketplaces: (id: string, marketplaces: string[]) =>
+    request<AccountView>(`/accounts/${seg(id)}/marketplaces`, { method: 'PUT', body: { marketplaces } }),
 };
 
 export const loginApi = {
@@ -122,6 +128,7 @@ export const booksApi = {
   forget: (id: string) => request<BookView>(`/books/${seg(id)}/forget`, { method: 'POST' }),
   coverUrl: (id: string) => `${API_BASE}/books/${seg(id)}/cover`,
   wanted: (q: PageParams) => request<WantedPage>('/wanted', { query: q }),
+  supplements: () => request<SupplementSummary>('/supplements'),
 };
 
 export const librivoxApi = {

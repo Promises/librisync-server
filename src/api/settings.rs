@@ -41,6 +41,12 @@ pub async fn put(State(app): State<AppState>, JsonBody(mut new): JsonBody<Settin
         let app = app.clone();
         tokio::spawn(async move { crate::backfill::run_once(&app).await });
     }
+    let pdfs_were_on = old.media.download_supplements && old.backfill.enabled && old.backfill.supplements;
+    let pdfs_are_on = new.media.download_supplements && new.backfill.enabled && new.backfill.supplements;
+    if pdfs_were_on && !pdfs_are_on {
+        // Queued PDF fetches would each spend a licence nobody wants any more.
+        crate::queue::drop_unwanted_supplements(&app).await?;
+    }
     // Concurrency, pacing, the window or the Plus switch may have changed.
     app.queue.wake();
     Ok(Json(app.settings()))
