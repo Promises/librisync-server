@@ -3,7 +3,7 @@
 Each release is a git tag `vX.Y.Z`. Its section here becomes the GitHub release notes,
 and the image is published as `ghcr.io/promises/librisync-server:X.Y.Z`.
 
-## Unreleased
+## v0.4.0
 
 Brings the server up to the LibriSync core's port of Libation 14.x.
 
