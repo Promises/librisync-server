@@ -1439,7 +1439,7 @@ dependencies = [
 
 [[package]]
 name = "librisync-server"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2018,7 +2018,7 @@ dependencies = [
 [[package]]
 name = "rust-core"
 version = "0.0.1"
-source = "git+https://github.com/Promises/LibriSync?rev=77bc5af32162d3e2d43e053a32a4e2ebaad8fa30#77bc5af32162d3e2d43e053a32a4e2ebaad8fa30"
+source = "git+https://github.com/Promises/LibriSync?rev=e7337ddd7fe1b2597824b6e79b2d05a2bc2076aa#e7337ddd7fe1b2597824b6e79b2d05a2bc2076aa"
 dependencies = [
  "aes",
  "anyhow",
