@@ -3,6 +3,15 @@
 Each release is a git tag `vX.Y.Z`. Its section here becomes the GitHub release notes,
 and the image is published as `ghcr.io/promises/librisync-server:X.Y.Z`.
 
+## v0.4.1
+
+- **Very long books now download.** Box sets of roughly 190 hours or more failed while
+  joining or converting (`Cannot allocate memory`), even with plenty of free RAM. Expect
+  such a book to need about 4 GB of memory and free disk of several times its size, and to
+  spend a long while validating.
+- Those books also get the LibriSync identity tags; their index was over the tag
+  writer's size limit.
+
 ## v0.4.0
 
 Brings the server up to the LibriSync core's port of Libation 14.x.

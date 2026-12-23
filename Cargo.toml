@@ -1,6 +1,6 @@
 [package]
 name = "librisync-server"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Self-hosted LibriSync daemon: syncs and downloads purchased audiobook libraries"
 license = "GPL-3.0-or-later"
@@ -15,7 +15,7 @@ path = "src/main.rs"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 # The shared LibriSync core, pinned to a commit of the app repository. See README
 # "Updating the core" before bumping it.
-rust-core = { git = "https://github.com/Promises/LibriSync", rev = "77bc5af32162d3e2d43e053a32a4e2ebaad8fa30" }
+rust-core = { git = "https://github.com/Promises/LibriSync", rev = "e7337ddd7fe1b2597824b6e79b2d05a2bc2076aa" }
 
 # Must match rust-core's majors: two libsqlite3-sys versions won't link, and
 # `pipeline::run` takes rust-core's `reqwest::Client`.
