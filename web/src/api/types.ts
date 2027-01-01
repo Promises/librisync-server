@@ -126,6 +126,8 @@ export type AccountView = {
   id: string;
   provider: ProviderId;
   name: string;
+  /** What the account signed in with; `name` is this until renamed. */
+  signInName: string;
   locale: string | null;
   enabled: boolean;
   autoDownloadNew: boolean;
@@ -162,7 +164,7 @@ export type MarketplaceProbe = {
   canAdd: boolean;
 };
 
-export type AccountPatch = Partial<Pick<AccountView, 'enabled' | 'autoDownloadNew' | 'backfill'>>;
+export type AccountPatch = Partial<Pick<AccountView, 'enabled' | 'autoDownloadNew' | 'backfill' | 'name'>>;
 
 export type DeviceCodeSession = {
   sessionId: string;
@@ -419,6 +421,7 @@ export type Settings = {
     libraryDir: string;
     folderTemplate: string;
     noSeriesFolderTemplate: string;
+    fileTemplate: string;
     format: OutputFormat;
     writeSidecars: boolean;
     updateExistingTags: boolean;

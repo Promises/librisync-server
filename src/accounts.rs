@@ -34,6 +34,8 @@ pub struct AccountView {
     pub id: String,
     pub provider: String,
     pub name: String,
+    /// The name the account signed in with; `name` is this until the user renames it.
+    pub sign_in_name: String,
     pub locale: Option<String>,
     pub enabled: bool,
     pub auto_download_new: bool,
@@ -59,6 +61,7 @@ struct ViewRow {
     account_id: String,
     provider: String,
     account_name: String,
+    display_name: Option<String>,
     locale_code: String,
     enabled: bool,
     auto_download_new: bool,
@@ -83,6 +86,7 @@ const VIEW_SQL: &str = "
 SELECT a.account_id,
        COALESCE(a.provider, 'audible') AS provider,
        a.account_name,
+       s.display_name,
        a.locale_code,
        COALESCE(s.enabled, 1) AS enabled,
        COALESCE(s.auto_download_new, 1) AS auto_download_new,
@@ -111,7 +115,8 @@ fn to_view(r: ViewRow, cap: u32, now: DateTime<Utc>, syncing: bool) -> AccountVi
         .is_some_and(|u| u > now);
     AccountView {
         id: r.account_id,
-        name: r.account_name,
+        name: r.display_name.unwrap_or_else(|| r.account_name.clone()),
+        sign_in_name: r.account_name,
         locale: audible.then_some(r.locale_code),
         enabled: r.enabled,
         auto_download_new: r.auto_download_new,
@@ -148,7 +153,7 @@ fn to_view(r: ViewRow, cap: u32, now: DateTime<Utc>, syncing: bool) -> AccountVi
 pub async fn list(app: &App) -> sqlx::Result<Vec<AccountView>> {
     let now = time::now();
     let cap = app.settings().audible.daily_licence_cap;
-    let rows: Vec<ViewRow> = sqlx::query_as(&format!("{VIEW_SQL} ORDER BY provider, a.account_name"))
+    let rows: Vec<ViewRow> = sqlx::query_as(&format!("{VIEW_SQL} ORDER BY provider, COALESCE(s.display_name, a.account_name) COLLATE NOCASE"))
         .bind(time::fmt(now - chrono::Duration::hours(24)))
         .fetch_all(&app.db)
         .await?;
@@ -538,6 +543,7 @@ mod tests {
             account_id: "a".into(),
             provider: provider.into(),
             account_name: "A".into(),
+            display_name: None,
             locale_code: "us".into(),
             enabled: true,
             auto_download_new: true,

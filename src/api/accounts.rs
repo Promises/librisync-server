@@ -100,7 +100,12 @@ pub struct AccountPatch {
     enabled: Option<bool>,
     auto_download_new: Option<bool>,
     backfill: Option<bool>,
+    /// A name of the user's own; blank goes back to the sign-in name.
+    name: Option<String>,
 }
+
+/// Longest account name, in characters.
+const MAX_NAME_CHARS: usize = 60;
 
 pub async fn patch(
     State(app): State<AppState>,
@@ -108,7 +113,18 @@ pub async fn patch(
     JsonBody(p): JsonBody<AccountPatch>,
 ) -> ApiResult<Json<AccountView>> {
     view_or_404(&app, &id).await?;
+    let name = p.name.as_deref().map(str::trim);
+    if name.is_some_and(|n| n.chars().count() > MAX_NAME_CHARS || n.chars().any(char::is_control)) {
+        return Err(ApiError::invalid("The name must be at most 60 characters, on one line"));
+    }
     accounts::ensure_state(&app, &id).await?;
+    if let Some(name) = name {
+        sqlx::query("UPDATE account_state SET display_name = NULLIF(?, '') WHERE account_id = ?")
+            .bind(name)
+            .bind(&id)
+            .execute(&app.db)
+            .await?;
+    }
     sqlx::query(
         "UPDATE account_state SET enabled = COALESCE(?, enabled), auto_download_new = COALESCE(?, auto_download_new),
                 backfill = COALESCE(?, backfill) WHERE account_id = ?",
@@ -150,7 +166,7 @@ pub async fn delete(
 ) -> ApiResult<Response> {
     let account = accounts::load_json(&app, &id).await?.ok_or_else(|| ApiError::not_found("Account not found"))?;
     let provider = accounts::provider_of(&account)?;
-    let name = account.get("account_name").and_then(Value::as_str).unwrap_or(&id).to_string();
+    let name = view_or_404(&app, &id).await?.name;
 
     if q.deregister.unwrap_or(false) && provider == ProviderId::Audible {
         let parsed: rust_core::api::auth::Account = serde_json::from_value(account.clone())

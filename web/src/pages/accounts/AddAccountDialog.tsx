@@ -41,7 +41,7 @@ const METHOD_ORDER: LoginMethod[] = ['deviceCode', 'credentials', 'externalBrows
 type Step = { kind: 'provider' } | { kind: 'method'; provider: ProviderInfo } | { kind: 'flow'; provider: ProviderInfo; method: LoginMethod };
 
 /** Signing in again to an existing account: the server replaces its credentials in place. */
-export type ReauthTarget = { provider: ProviderId; locale: string | null; name: string };
+export type ReauthTarget = { provider: ProviderId; locale: string | null; name: string; signInName: string };
 
 function firstStep(p: ProviderInfo): Step {
   const methods = METHOD_ORDER.filter((m) => p.loginMethods.includes(m));
@@ -177,7 +177,7 @@ export function AddAccountDialog({
         <CredentialsFlow
           provider={step.provider}
           onAdded={onAdded}
-          defaultEmail={reauth?.name.includes('@') ? reauth.name : undefined}
+          defaultEmail={reauth?.signInName.includes('@') ? reauth.signInName : undefined}
         />
       )}
       {step.kind === 'flow' && step.method === 'none' && <NoSignInFlow provider={step.provider} onAdded={onAdded} />}

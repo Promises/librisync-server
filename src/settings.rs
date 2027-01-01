@@ -73,6 +73,10 @@ pub struct Media {
     pub library_dir: String,
     pub folder_template: String,
     pub no_series_folder_template: String,
+    /// The name of a single-file book, without its extension. Settings saved before it
+    /// existed read as `{title}`.
+    #[serde(default = "default_file_template")]
+    pub file_template: String,
     pub format: Format,
     pub write_sidecars: bool,
     /// Let the "Update tags" task rewrite the tags (and `metadata.opf`) of books already
@@ -85,6 +89,10 @@ pub struct Media {
     /// settings saved before it existed read as off.
     #[serde(default)]
     pub download_supplements: bool,
+}
+
+fn default_file_template() -> String {
+    template::DEFAULT_FILE_TEMPLATE.into()
 }
 
 fn enabled_by_default() -> bool {
@@ -159,6 +167,7 @@ impl Default for Settings {
                 library_dir: String::new(),
                 folder_template: template::DEFAULT_SERIES_TEMPLATE.into(),
                 no_series_folder_template: template::DEFAULT_TEMPLATE.into(),
+                file_template: default_file_template(),
                 format: Format::M4b,
                 write_sidecars: true,
                 update_existing_tags: true,
@@ -232,6 +241,9 @@ impl Settings {
         }
         if let Err(e) = template::validate(&self.media.no_series_folder_template) {
             return err("media.noSeriesFolderTemplate", e);
+        }
+        if let Err(e) = template::validate_file_name(&self.media.file_template) {
+            return err("media.fileTemplate", e);
         }
         if !(1..=168).contains(&self.sync.interval_hours) {
             return err("sync.intervalHours", "must be between 1 and 168");

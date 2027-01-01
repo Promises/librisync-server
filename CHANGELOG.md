@@ -3,6 +3,17 @@
 Each release is a git tag `vX.Y.Z`. Its section here becomes the GitHub release notes,
 and the image is published as `ghcr.io/promises/librisync-server:X.Y.Z`.
 
+## v0.5.0
+
+- **Rename accounts.** The pencil on an account's card gives it a name of your own, handy
+  with several Audible accounts. Signing in again keeps it; leaving it blank goes back to
+  the sign-in name.
+- **Name your book files.** **Settings → Media management → File name** takes the same
+  tokens as the folder templates (default `{title}`, as before). It applies to new
+  downloads; existing files aren't renamed, and downloading a book again keeps the name
+  it has. MP3-per-chapter books keep their chapter
+  names.
+
 ## v0.4.1
 
 - **Very long books now download.** Box sets of roughly 190 hours or more failed while

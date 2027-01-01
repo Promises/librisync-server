@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Globe, KeyRound, Plus, RefreshCw, Snowflake, Trash2 } from 'lucide-react';
+import { Globe, KeyRound, Pencil, Plus, RefreshCw, Snowflake, Trash2 } from 'lucide-react';
 import { accountsApi } from '../../api/endpoints';
 import { keys, useProviders } from '../../api/queries';
 import type { AccountPatch, AccountView } from '../../api/types';
@@ -17,6 +17,7 @@ import { toast } from '../../components/Toast';
 import { useNow } from '../../hooks/useNow';
 import { formatDateTime, formatDuration, formatNumber, formatRelative } from '../../lib/format';
 import { MarketplacesDialog } from './MarketplacesDialog';
+import { RenameDialog } from './RenameDialog';
 import styles from './AccountCard.module.css';
 
 function SyncSummary({ account, now }: { account: AccountView; now: number }) {
@@ -49,6 +50,7 @@ export function AccountCard({ account, onReauth }: { account: AccountView; onRea
   const now = useNow();
   const navigate = useNavigate();
   const [editingMarketplaces, setEditingMarketplaces] = useState(false);
+  const [renaming, setRenaming] = useState(false);
 
   const locale = account.locale
     ? (providers.data?.find((p) => p.id === account.provider)?.locales.find((l) => l.code === account.locale)?.name ??
@@ -148,6 +150,14 @@ export function AccountCard({ account, onReauth }: { account: AccountView; onRea
               : ''}
           </p>
         </div>
+        <Button
+          size="sm"
+          variant="ghost"
+          iconOnly
+          icon={<Pencil size={14} />}
+          label={`Rename ${account.name}`}
+          onClick={() => setRenaming(true)}
+        />
         {account.syncing ? (
           <Badge tone="accent" icon={<Spinner size={10} />}>
             Syncing
@@ -327,6 +337,7 @@ export function AccountCard({ account, onReauth }: { account: AccountView; onRea
         </div>
       </footer>
       {/* Mounted only while open, so each opening starts from what is saved. */}
+      {renaming && <RenameDialog account={account} onClose={() => setRenaming(false)} />}
       {editingMarketplaces && <MarketplacesDialog account={account} onClose={() => setEditingMarketplaces(false)} />}
     </article>
   );

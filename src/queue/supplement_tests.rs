@@ -581,8 +581,8 @@ async fn the_stem_on_disk_is_the_one_pdf_or_the_one_single_file_book() {
     std::fs::write(d.join("02 - One.mp3"), b"").unwrap();
     std::fs::write(d.join(".librisync-tmp.x.Book.pdf"), b"").unwrap();
     assert_eq!(stem_on_disk(d).await, None, "MP3 per chapter names no stem");
-    std::fs::write(d.join("Saga 2 - The Book.m4b"), b"").unwrap();
-    assert_eq!(stem_on_disk(d).await.as_deref(), Some("Saga 2 - The Book"));
+    std::fs::write(d.join("02 - The Book.m4b"), b"").unwrap();
+    assert_eq!(stem_on_disk(d).await.as_deref(), Some("02 - The Book"));
     std::fs::write(d.join("Companion.pdf"), b"%PDF").unwrap();
     assert_eq!(stem_on_disk(d).await.as_deref(), Some("Companion"), "an existing PDF's name wins");
 }

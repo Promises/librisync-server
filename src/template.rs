@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SERIES_TEMPLATE: &str = "{author}/{series}/{seriesSequence} - {title}";
 pub const DEFAULT_TEMPLATE: &str = "{author}/{title}";
+pub const DEFAULT_FILE_TEMPLATE: &str = "{title}";
 
 pub const TOKENS: &[&str] = &[
     "author",
@@ -146,15 +147,7 @@ pub fn validate(template: &str) -> Result<(), String> {
 pub fn render(template: &str, v: &TemplateValues) -> PathBuf {
     let mut path = PathBuf::new();
     for component in template.trim().split('/') {
-        let Ok(parts) = pieces(component) else { continue };
-        let mut raw = String::new();
-        for p in parts {
-            match p {
-                Piece::Text(t) => raw.push_str(t),
-                Piece::Token(name) => raw.push_str(&sanitize_component(&v.get(name))),
-            }
-        }
-        let clean = sanitize_component(&tidy(&raw));
+        let clean = render_component(component, v);
         if !clean.is_empty() {
             path.push(clean);
         }
@@ -163,6 +156,19 @@ pub fn render(template: &str, v: &TemplateValues) -> PathBuf {
         path.push(fallback_title(v));
     }
     path
+}
+
+/// One path component with its tokens filled in, sanitised; empty when they all were.
+fn render_component(component: &str, v: &TemplateValues) -> String {
+    let Ok(parts) = pieces(component) else { return String::new() };
+    let mut raw = String::new();
+    for p in parts {
+        match p {
+            Piece::Text(t) => raw.push_str(t),
+            Piece::Token(name) => raw.push_str(&sanitize_component(&v.get(name))),
+        }
+    }
+    sanitize_component(&tidy(&raw))
 }
 
 fn fallback_title(v: &TemplateValues) -> String {
@@ -193,9 +199,28 @@ pub fn disambiguate(rel: &Path, id: &str) -> PathBuf {
     }
 }
 
-/// The file stem for single-file output (`{title}.m4b`).
-pub fn file_stem(v: &TemplateValues) -> String {
-    fallback_title(v)
+/// A file name template: tokens as for folders, but a single name. It needn't contain
+/// `{title}`: every book has a folder to itself.
+pub fn validate_file_name(template: &str) -> Result<(), String> {
+    let t = template.trim();
+    if t.is_empty() {
+        return Err("must not be empty".into());
+    }
+    if t.contains(['/', '\\']) {
+        return Err("is a file name, so it can't contain '/'".into());
+    }
+    pieces(t).map(|_| ())
+}
+
+/// The file stem for single-file output (`<stem>.m4b`), from a file name template. Falls
+/// back to the title when it renders empty.
+pub fn file_stem(template: &str, v: &TemplateValues) -> String {
+    let stem = render_component(template.trim(), v);
+    if stem.is_empty() {
+        fallback_title(v)
+    } else {
+        stem
+    }
 }
 
 /// Remove what an empty token leaves behind: doubled or dangling ` - ` separators and
@@ -336,7 +361,7 @@ mod tests {
     fn missing_author_and_title_have_fallbacks() {
         let b = TemplateValues::default();
         assert_eq!(render(DEFAULT_TEMPLATE, &b), PathBuf::from("Unknown Author/Unknown Title"));
-        assert_eq!(file_stem(&b), "Unknown Title");
+        assert_eq!(file_stem(DEFAULT_FILE_TEMPLATE, &b), "Unknown Title");
     }
 
     #[test]
@@ -368,4 +393,26 @@ mod tests {
         assert!(last.ends_with(" [B0123456789]"));
         assert_eq!(out.parent(), Some(Path::new("A")));
     }
+
+    #[test]
+    fn the_file_name_template_names_the_file_and_falls_back_to_the_title() {
+        let v = TemplateValues {
+            authors: vec!["Ann Author".into()],
+            title: "Dune: Part 1".into(),
+            series: "Saga".into(),
+            series_sequence: "2".into(),
+            ..Default::default()
+        };
+        assert_eq!(file_stem("{title}", &v), "Dune - Part 1");
+        assert_eq!(file_stem("{author} - {seriesSequence} - {title}", &v), "Ann Author - 2 - Dune - Part 1");
+        // An empty token leaves no dangling separator, and an empty name is the title.
+        assert_eq!(file_stem("{title} ({year})", &v), "Dune - Part 1");
+        assert_eq!(file_stem("{subtitle}", &v), "Dune - Part 1");
+
+        assert!(validate_file_name("{asin}").is_ok());
+        for bad in ["", " ", "{author}/{title}", "a\\b", "{nope}", "{title"] {
+            assert!(validate_file_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
 }

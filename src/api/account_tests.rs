@@ -1,4 +1,4 @@
-//! Account endpoints: extra Audible marketplaces.
+//! Account endpoints: extra Audible marketplaces and renaming.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -20,6 +20,28 @@ async fn call(app: &AppState, method: &str, uri: &str, body: Option<Value>) -> (
     let status = resp.status();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn an_account_can_be_renamed_and_goes_back_to_its_sign_in_name() {
+    let (app, _dir) = test_app().await;
+    add_account(&app, "chirp:1", "chirp").await;
+    let uri = "/api/v1/accounts/chirp%3A1";
+    let (_, before) = call(&app, "GET", uri, None).await;
+    let original = before["name"].clone();
+
+    let (s, view) = call(&app, "PATCH", uri, Some(json!({ "name": "  Audible 2  " }))).await;
+    assert_eq!(s, StatusCode::OK, "{view}");
+    assert_eq!((&view["name"], &view["signInName"]), (&json!("Audible 2"), &original));
+    // Another setting's patch leaves the name alone.
+    let (_, view) = call(&app, "PATCH", uri, Some(json!({ "backfill": false }))).await;
+    assert_eq!(view["name"], "Audible 2");
+
+    let (s, _) = call(&app, "PATCH", uri, Some(json!({ "name": "x".repeat(61) }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let (_, view) = call(&app, "PATCH", uri, Some(json!({ "name": " " }))).await;
+    assert_eq!(view["name"], original);
 }
 
 #[tokio::test]

@@ -327,7 +327,10 @@ async fn execute_inner(
         },
         work_dir: app.cfg.work_dir().join(row.id.to_string()),
         dest_dir: app.cfg.library_dir.join(&rel),
-        file_stem: template::file_stem(&values),
+        file_stem: match name_already_there(app, &row.book_id, &rel).await? {
+            Some(stem) => stem,
+            None => template::file_stem(&settings.media.file_template, &values),
+        },
         write_sidecars: settings.media.write_sidecars,
         // A PDF already in the folder (an earlier download) is kept.
         supplement: SupplementOptions { fetch: want_pdf, overwrite: false },
@@ -368,6 +371,20 @@ async fn execute_inner(
     }
 }
 
+/// The name the book's file already has, when it is being downloaded again into the folder
+/// it is in: a new name (the file template or the title changed since) would leave both
+/// files there, and the book twice in Audiobookshelf.
+async fn name_already_there(app: &App, book_id: &str, rel: &Path) -> anyhow::Result<Option<String>> {
+    let previous: Option<String> = sqlx::query_scalar("SELECT output_path FROM downloads WHERE book_id = ?")
+        .bind(book_id)
+        .fetch_optional(&app.db)
+        .await?;
+    if previous.as_deref() != Some(rel.to_string_lossy().as_ref()) {
+        return Ok(None);
+    }
+    Ok(stem_on_disk(&app.cfg.library_dir.join(rel)).await)
+}
+
 /// Where a PDF-only item saves its PDF: the folder its book was saved to, and the file
 /// stem its book got. `Err` = it can't run (said why), so no licence is spent.
 async fn supplement_target(
@@ -393,7 +410,7 @@ async fn supplement_target(
     // it (a renamed title, a changed template): the PDF must sit beside the audio.
     let stem = match stem_on_disk(&dir).await {
         Some(stem) => stem,
-        None => template::file_stem(&books::template_values(meta, source)),
+        None => template::file_stem(&app.settings().media.file_template, &books::template_values(meta, source)),
     };
     Ok(Ok((dir, stem)))
 }
@@ -438,7 +455,9 @@ pub(crate) async fn stem_on_disk(dir: &Path) -> Option<String> {
         let (stem, ext) = (stem.to_string_lossy().into_owned(), ext.to_string_lossy().to_ascii_lowercase());
         match ext.as_str() {
             "pdf" => pdfs.push(stem),
-            "m4b" | "m4a" | "mp3" | "mp4" | "aac" if !is_chapter_file(&stem) => audio.push(stem),
+            // Only MP3 is ever written per chapter: "02 - Title.m4b" is a whole book.
+            "m4b" | "m4a" | "mp4" | "aac" => audio.push(stem),
+            "mp3" if !is_chapter_file(&stem) => audio.push(stem),
             _ => {}
         }
     }
