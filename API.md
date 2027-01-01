@@ -174,6 +174,7 @@ type AccountView = {
   id: string;                  // Accounts.account_id
   provider: ProviderId;
   name: string;                // display name
+  signInName: string;                 // what it signed in with; `name` until renamed
   locale: string | null;       // Audible country code
   enabled: boolean;            // included in scheduled sync
   autoDownloadNew: boolean;
@@ -195,7 +196,7 @@ type AccountView = {
 |---|---|---|
 | GET | `/api/v1/accounts` | → `AccountView[]` |
 | GET | `/api/v1/accounts/{id}` | → `AccountView` |
-| PATCH | `/api/v1/accounts/{id}` | `{enabled?, autoDownloadNew?, backfill?}` → `AccountView` |
+| PATCH | `/api/v1/accounts/{id}` | `{enabled?, autoDownloadNew?, backfill?, name?}` → `AccountView`. `name` renames the account (≤ 60 characters; `""` goes back to `signInName`). |
 | DELETE | `/api/v1/accounts/{id}` | `?deregister=true` also deregisters the Audible device → `204`. Books stay on disk. |
 | POST | `/api/v1/accounts/{id}/sync` | start a sync now → `202` |
 | POST | `/api/v1/accounts/{id}/clear-cooldown` | → `AccountView` |
@@ -607,6 +608,7 @@ type Settings = {
     libraryDir: string;                 // read-only (env)
     folderTemplate: string;             // "{author}/{series}/{seriesSequence} - {title}"
     noSeriesFolderTemplate: string;     // "{author}/{title}"
+    fileTemplate: string;               // "{title}"; single-file books, no extension, no '/'
     format: 'm4b' | 'mp3';
     writeSidecars: boolean;
     updateExistingTags: boolean;       // the "Update tags" task may retag earlier downloads (default true)

@@ -41,6 +41,8 @@ pub struct FakeExecutor {
     pub plan_options: Mutex<Vec<serde_json::Value>>,
     /// The supplement options of every pipeline run, in order.
     pub run_supplement: Mutex<Vec<rust_core::pipeline::SupplementOptions>>,
+    /// The file stem of every pipeline run, in order.
+    pub run_stems: Mutex<Vec<String>>,
 }
 
 impl FakeExecutor {
@@ -91,6 +93,9 @@ impl Executor for FakeExecutor {
     async fn run(&self, job: PipelineJob, _p: ProgressFn, _c: CancellationToken) -> Result<PipelineOutput, PipelineError> {
         if let Ok(mut c) = self.run_calls.lock() {
             c.push(job.dest_dir.clone());
+        }
+        if let Ok(mut c) = self.run_stems.lock() {
+            c.push(job.file_stem.clone());
         }
         if let Ok(mut c) = self.run_supplement.lock() {
             c.push(job.supplement);

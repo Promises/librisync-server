@@ -657,7 +657,8 @@ async fn message_for(app: &App, item: &HistoryItem) -> Message {
     let mut account = None;
     if let Some(id) = &item.account_id {
         let row: Option<(String, String)> =
-            sqlx::query_as("SELECT COALESCE(provider, 'audible'), account_name FROM core.Accounts WHERE account_id = ?")
+            sqlx::query_as("SELECT COALESCE(a.provider, 'audible'), COALESCE(s.display_name, a.account_name)
+             FROM core.Accounts a LEFT JOIN account_state s ON s.account_id = a.account_id WHERE a.account_id = ?")
                 .bind(id)
                 .fetch_optional(&app.db)
                 .await

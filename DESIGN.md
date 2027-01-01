@@ -263,7 +263,8 @@ file in an author folder): `{author}/{series}/{seriesSequence} - {title}` when t
 is in a series, else `{author}/{title}`. Tokens: `{author}` (first author), `{authors}`,
 `{title}`, `{subtitle}`, `{series}`, `{seriesSequence}`, `{year}`, `{narrator}`,
 `{asin}`, `{provider}`. Path components are sanitised (no `/ \ : * ? " < > |`, no trailing
-dots/spaces, ≤ 120 bytes). The audio file is `{title}.m4b`; MP3 output is
+dots/spaces, ≤ 120 bytes). A single audio file is named by `media.fileTemplate` (same
+tokens, default `{title}`); MP3-per-chapter output is
 `NN - Chapter Title.mp3`. Sidecars (on by default): `cover.jpg`, `desc.txt`,
 `reader.txt`, `metadata.opf`.
 

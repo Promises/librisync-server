@@ -43,7 +43,7 @@ export function AccountsPage() {
               key={a.id}
               account={a}
               onReauth={(acc) => {
-                setReauth({ provider: acc.provider, locale: acc.locale, name: acc.name });
+                setReauth({ provider: acc.provider, locale: acc.locale, name: acc.name, signInName: acc.signInName });
                 setAdding(true);
               }}
             />

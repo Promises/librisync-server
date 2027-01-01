@@ -40,6 +40,9 @@ export function validateSettings(s: Settings): FieldErrors {
   else if (!s.media.noSeriesFolderTemplate.includes('{title}'))
     e['media.noSeriesFolderTemplate'] = 'Include {title}, or books by the same author share a folder.';
 
+  if (!s.media.fileTemplate.trim()) e['media.fileTemplate'] = 'The template cannot be empty.';
+  else if (s.media.fileTemplate.includes('/')) e['media.fileTemplate'] = "This is a file name, so it can't contain '/'.";
+
   if (!intIn(s.sync.intervalHours, 1, 168)) e['sync.intervalHours'] = 'A whole number of hours from 1 to 168.';
 
   const { windowStart, windowEnd } = s.backfill;

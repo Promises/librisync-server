@@ -57,13 +57,13 @@ function usePreviewBooks(): { series: TemplateBook; standalone: TemplateBook; ex
   };
 }
 
-function TemplatePreview({ template, book, format }: { template: string; book: TemplateBook; format: Settings['media']['format'] }) {
+function TemplatePreview({ template, book, media }: { template: string; book: TemplateBook; media: Settings['media'] }) {
   const result = renderFolderTemplate(template, book);
   return (
     <div className={styles.preview}>
       <code className={styles.previewPath}>
         <span className={styles.previewRoot}>…/</span>
-        {result.path || <em>(empty)</em>}/<span className={styles.previewFile}>{outputFileExample(book, format)}</span>
+        {result.path || <em>(empty)</em>}/<span className={styles.previewFile}>{outputFileExample(book, media.format, media.fileTemplate)}</span>
       </code>
       {result.unknownTokens.length > 0 && (
         <p className={styles.previewWarning}>Unknown token{result.unknownTokens.length > 1 ? 's' : ''}: {result.unknownTokens.join(', ')}</p>
@@ -101,7 +101,7 @@ export function MediaSection({ draft, set, errors }: SectionProps) {
             />
           )}
         </FormField>
-        <TemplatePreview template={m.folderTemplate} book={preview.series} format={m.format} />
+        <TemplatePreview template={m.folderTemplate} book={preview.series} media={m} />
 
         <FormField
           label="Folder for standalone books"
@@ -122,7 +122,23 @@ export function MediaSection({ draft, set, errors }: SectionProps) {
             />
           )}
         </FormField>
-        <TemplatePreview template={m.noSeriesFolderTemplate} book={preview.standalone} format={m.format} />
+        <TemplatePreview template={m.noSeriesFolderTemplate} book={preview.standalone} media={m} />
+
+        <FormField
+          label="File name"
+          error={errors['media.fileTemplate']}
+          hint="Names the single audio file in the folder, without its extension. New downloads only. MP3 per chapter keeps the chapter names."
+        >
+          {(p) => (
+            <TextInput
+              {...p}
+              className={styles.mono}
+              spellCheck={false}
+              value={m.fileTemplate}
+              onChange={(e) => set('media', 'fileTemplate', e.target.value)}
+            />
+          )}
+        </FormField>
 
         <details className={styles.tokens}>
           <summary>Available tokens</summary>

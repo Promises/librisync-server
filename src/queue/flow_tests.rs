@@ -61,6 +61,31 @@ async fn priorities_order_the_queue_and_requeueing_upgrades() {
 }
 
 #[tokio::test]
+async fn downloading_again_keeps_the_file_name_the_book_already_has() {
+    let exec = Arc::new(FakeExecutor::default());
+    let (app, _dir) = test_app_with(exec.clone()).await;
+    add_account(&app, "chirp:1", "chirp").await;
+    add_book(&app, "chirp:1", "chirp", "chirp_1", "The Book").await;
+    enqueue(&app, "chirp_1", Priority::Manual, false).await.unwrap();
+    settle(&app).await;
+    let folder = app.cfg.library_dir.join("Ann Author/Saga/2 - The Book");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("The Book.m4b"), b"audio").unwrap();
+
+    let mut settings = app.stored_settings();
+    settings.media.file_template = "{author} - {title}".into();
+    app.set_settings(settings);
+    enqueue(&app, "chirp_1", Priority::Manual, true).await.unwrap();
+    settle(&app).await;
+    // The file is gone: there is no name to keep, so the template applies.
+    std::fs::remove_file(folder.join("The Book.m4b")).unwrap();
+    enqueue(&app, "chirp_1", Priority::Manual, true).await.unwrap();
+    settle(&app).await;
+
+    assert_eq!(*exec.run_stems.lock().unwrap(), ["The Book", "The Book", "Ann Author - The Book"]);
+}
+
+#[tokio::test]
 async fn a_successful_download_is_recorded_under_the_template_path() {
     let (app, _dir) = test_app_with(Arc::new(FakeExecutor::default())).await;
     add_account(&app, "chirp:1", "chirp").await;

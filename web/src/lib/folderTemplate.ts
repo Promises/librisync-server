@@ -89,8 +89,8 @@ export function renderFolderTemplate(template: string, book: TemplateBook): Temp
 }
 
 /** The file name(s) the pipeline writes inside the folder. */
-export function outputFileExample(book: TemplateBook, format: 'm4b' | 'mp3'): string {
-  if (format === 'm4b') return `${sanitizeComponent(book.title)}.m4b`;
+export function outputFileExample(book: TemplateBook, format: 'm4b' | 'mp3', fileTemplate: string): string {
+  if (format === 'm4b') return `${renderFolderTemplate(fileTemplate, book).path || sanitizeComponent(book.title)}.m4b`;
   return '01 - Chapter One.mp3, 02 - Chapter Two.mp3, …';
 }
 

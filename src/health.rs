@@ -88,7 +88,7 @@ pub async fn check(app: &AppState) -> Vec<HealthItem> {
 
     let now = time::now();
     match sqlx::query_as::<_, AccountHealth>(
-        "SELECT a.account_id, a.account_name, COALESCE(a.provider, 'audible') AS provider,
+        "SELECT a.account_id, COALESCE(s.display_name, a.account_name) AS account_name, COALESCE(a.provider, 'audible') AS provider,
                 COALESCE(s.auth_status, 'unknown') AS auth_status,
                 p.cooldown_until, s.last_sync_ok, s.last_sync_message
          FROM core.Accounts a LEFT JOIN account_state s ON s.account_id = a.account_id
